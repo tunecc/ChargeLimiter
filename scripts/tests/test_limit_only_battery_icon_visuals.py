@@ -216,6 +216,74 @@ def flow_params_of(body: str, case_name: str):
     return float(m.group(1)), float(m.group(2))
 
 
+def bool_statement(body: str, name: str) -> str:
+    """取出 `BOOL <name> = ...;` 整条语句（允许跨行）。
+
+    必须取到分号才算完整：只取 `BOOL <name> =` 后半行的话，把其中一个判据拆到下一行、
+    或者拆成两个 BOOL 再相与，都会让"表达式里应有某判据"的断言失去意义。
+    """
+    body = strip_comments(body)
+    match = re.search(r"\bBOOL\s+" + name + r"\s*=", body)
+    if match is None:
+        raise AssertionError(f"BOOL {name} = 赋值缺失")
+    end = body.index(";", match.end())
+    return body[match.start():end]
+
+
+def resolved_statement(body: str, name: str) -> str:
+    """取出 `BOOL <name> = ...;`，并把方法内先定义的 BOOL 别名内联展开。
+
+    容忍 `BOOL limitOnly = ...operationMode == CLOperationModeLimitOnly;` 再接
+    `BOOL showHighMarker = (self.chargeAbove < 100) && !limitOnly;` 的写法——本仓库
+    `applyVisualStateAnimated:` 里就有同款临时变量。断言死盯字面量会挡住这种合理重构，
+    反过来又把 `BOOL limitOnly = NO;` 这种常量假值放过去，所以两边都要展开后判定。
+    """
+    body = strip_comments(body)
+    aliases = {
+        m.group(1): m.group(2).strip()
+        for m in re.finditer(r"\bBOOL\s+(\w+)\s*=\s*([^;]+);", body)
+    }
+    stmt = bool_statement(body, name)
+    for _ in range(len(aliases) + 1):  # 别名可能再引用别名，迭代到不动点即可
+        changed = False
+        for alias, expr in aliases.items():
+            if alias == name:
+                continue
+            if re.search(rf"(?<!\w){re.escape(alias)}(?!\w)", stmt):
+                stmt = re.sub(rf"(?<!\w){re.escape(alias)}(?!\w)", f"({expr})", stmt)
+                changed = True
+        if not changed:
+            break
+    return stmt
+
+
+def strip_negations(text: str) -> str:
+    """把 `!( ... )` / `!ident` / `!ident.selector` 形态替换成占位符。
+
+    用途：判定"表达式里是否残留一个**未被否定**的 `operationMode == CLOperationModeLimitOnly`"
+    ——`!=` 与 `==` 一字之差，语义正好相反（只判存在性会漏过把 `!=` 反转成 `==` 的改动），
+    所以先把所有取反形态摘掉，再看剩下的部分。
+    """
+    previous = None
+    while previous != text:
+        previous = text
+        text = re.sub(r"!\s*\(\s*[^()]*\)", "NEG", text)
+        text = re.sub(r"!\s*[A-Za-z_]\w*(?:\s*\.\s*\w+)?", "NEG", text)
+    return text
+
+
+# 常量假值短路：写成这样语句仍在源码里，运行时永不执行。只做"字符串存在"断言的测试会全绿，
+# 所以对每个门控表达式都要单独排一遍这些形态（与 gate_regex 刻意不容忍假值是同一个理由）。
+CONSTANT_FALSE_PATTERNS = (
+    r"\b(?:NO|false|FALSE)\s*&&",
+    r"&&\s*\b(?:NO|false|FALSE)\b",
+    r"\b0\s*&&",
+    r"&&\s*0\b",
+    r"!\s*\(?\s*YES\b",
+    r"\(\s*(?:NO|false|FALSE|0)\s*\)",  # 经别名展开后留下的裸常量操作数
+)
+
+
 class EnumAndJudgementTests(unittest.TestCase):
     """枚举与判据：仅限流态必须存在，判据只读仅限流自有事实源，且短路必须先于 daemon 链。"""
 
@@ -641,6 +709,129 @@ class RefreshChainTests(unittest.TestCase):
             "viewWillAppear 的启动重算",
         )
         self.assertIn("batteryInfoDidUpdate", branch)
+
+
+class MarkerLineTests(unittest.TestCase):
+    """标记线：仅限流态不画「停止充电电量」绿竖杠，完整控制/关闭态零回归。
+
+    这组断言的由来：0c1d8cc 的规格只写到填充色 / 动画 / 状态图标 / 文案 / 刷新链，标记线
+    整段落在规格之外，于是仅限流模式下 chargeAbove 的持久化值（缺省 80）照画一条 3pt 绿竖杠。
+    蓝色 lowMarker 早被 showLowMarker = NO 全局隐藏，两条线门控本就不对称——所以这里既守
+    「限流态不画」，也守「完整控制态照画」，还守「判据不与填充色分叉」。
+    """
+
+    def setUp(self):
+        self.update = method_body(VC, "- (void)updateMarkersAnimated:(BOOL)animated")
+
+    def test_high_marker_gate_needs_both_value_and_mode(self):
+        stmt = resolved_statement(self.update, "showHighMarker")
+        self.assertRegex(stmt, r"chargeAbove\s*<\s*100", "保留 chargeAbove < 100 的值判据")
+        self.assertIn(
+            "CLOperationModeLimitOnly",
+            stmt,
+            "showHighMarker 必须再按运行模式收口（含经 BOOL 别名中转的写法）",
+        )
+        self.assertIn(
+            "operationMode",
+            stmt,
+            "模式判据必须读派生的 operationMode，不能换成别的模式来源",
+        )
+        self.assertIn("&&", stmt, "两个判据必须同时成立，不能用 || 二选一")
+        self.assertNotIn("||", stmt)
+
+    def test_high_marker_gate_negates_limit_only_not_affirms_it(self):
+        # `!=` 反转成 `==` 时源码里两处常量都还在，只判存在性的断言会全绿（实测 M4 漏过）。
+        # 剥掉所有取反形态后，不得再残留一个未被否定的"等于仅限流"。
+        self.assertNotRegex(
+            strip_negations(resolved_statement(self.update, "showHighMarker")),
+            r"operationMode\s*==\s*CLOperationModeLimitOnly",
+            "showHighMarker 必须对仅限流态取否：写成 == 会让限流态画竖杆、其他模式不画",
+        )
+
+    def test_high_marker_gate_is_not_constant_shorted(self):
+        stmt = resolved_statement(self.update, "showHighMarker")
+        for pattern in CONSTANT_FALSE_PATTERNS:
+            self.assertNotRegex(
+                stmt,
+                pattern,
+                f"showHighMarker 不得被常量假值短路（命中 {pattern}）：语句还在但永不执行",
+            )
+
+    def test_high_marker_alpha_follows_the_gate(self):
+        self.assertRegex(
+            strip_comments(self.update),
+            r"self\.highMarker\.alpha\s*=\s*showHighMarker\s*\?\s*1\.0\s*:\s*0\.0",
+            "highMarker 的显隐必须由 showHighMarker 驱动",
+        )
+
+    def test_high_marker_alpha_has_exactly_one_assignment(self):
+        # 出现第二个赋值点就等于给模式门控开了旁路
+        hits = re.findall(r"highMarker\.alpha", strip_comments(VC))
+        self.assertEqual(
+            len(hits), 1, f"highMarker.alpha 全文件只应有一处赋值，实际 {len(hits)} 处"
+        )
+
+    def test_low_marker_alpha_still_follows_show_low_marker(self):
+        self.assertRegex(
+            strip_comments(self.update),
+            r"self\.lowMarker\.alpha\s*=\s*self\.showLowMarker\s*\?",
+            "lowMarker 仍只由 showLowMarker 控制",
+        )
+
+    def test_marker_geometry_unchanged(self):
+        body = strip_comments(self.update)
+        self.assertRegex(
+            body,
+            r"lowX\s*=\s*BATTERY_FILL_PADDING\s*\+\s*BATTERY_USABLE_WIDTH"
+            r"\s*\*\s*\(self\.chargeBelow\s*/\s*100\.0\)",
+        )
+        self.assertRegex(
+            body,
+            r"highX\s*=\s*BATTERY_FILL_PADDING\s*\+\s*BATTERY_USABLE_WIDTH"
+            r"\s*\*\s*\(self\.chargeAbove\s*/\s*100\.0\)",
+        )
+        for x in ("lowX", "highX"):
+            self.assertRegex(
+                body,
+                rf"CGRectMake\({x}\s*-\s*1\.5,\s*BATTERY_FILL_PADDING,\s*3,\s*"
+                r"BATTERY_USABLE_HEIGHT\)",
+                f"{x} 标记线的位置与 3pt 满高尺寸不能被改动",
+            )
+
+    def test_high_marker_keeps_green_for_full_control(self):
+        # 只改可见性不改颜色：完整控制态的绿色仍由 chargeAbove < 100 决定
+        block = re.search(
+            r"self\.highMarker\s*=\s*\[\[UIView alloc\] init\];.*?addSubview:self\.highMarker",
+            strip_comments(VC),
+            re.S,
+        )
+        self.assertIsNotNone(block, "highMarker 创建块缺失")
+        self.assertRegex(
+            block.group(0),
+            r"highMarker\.backgroundColor\s*=\s*\[\s*UIColor\s+systemGreenColor\s*\]",
+        )
+
+    def test_marker_gate_reads_the_same_mode_source_as_fill_colour(self):
+        visual = strip_comments(
+            method_body(
+                VC,
+                "- (CLBatteryVisualState)visualStateForManager:(CLBatteryManager *)manager",
+            )
+        )
+        # 填充色判据的既有形态：同一处 operationMode 短路
+        self.assertRegex(visual, r"manager\.operationMode\s*==\s*CLOperationModeLimitOnly")
+        stmt = resolved_statement(self.update, "showHighMarker")
+        for bypass in ("limit_only_mode", "limitOnlyModeFlag"):
+            self.assertNotIn(
+                bypass, stmt, f"不得改读 {bypass} 绕过派生模式判据"
+            )
+
+    def test_config_update_does_not_touch_marker_visibility(self):
+        # 模式判据只能落在 updateMarkersAnimated: 一处；configDidUpdate 只负责把 chargeAbove
+        # 喂进来（间接触发重算），不得自己按模式改标记线
+        config = strip_comments(method_body(VC, "- (void)configDidUpdate"))
+        for symbol in ("highMarker", "lowMarker", "showLowMarker"):
+            self.assertNotIn(symbol, config, f"configDidUpdate 不得直接操作 {symbol}")
 
 
 class CopyTests(unittest.TestCase):

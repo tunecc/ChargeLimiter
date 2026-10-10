@@ -3909,7 +3909,12 @@ static UIViewController *CLTopVisibleViewController(void) {
     // 标记线起始位置 = BATTERY_FILL_PADDING (fillView的左边距)
     CGFloat lowX = BATTERY_FILL_PADDING + BATTERY_USABLE_WIDTH * (self.chargeBelow / 100.0);
     CGFloat highX = BATTERY_FILL_PADDING + BATTERY_USABLE_WIDTH * (self.chargeAbove / 100.0);
-    BOOL showHighMarker = (self.chargeAbove < 100);
+    // 仅限流态不画「停止充电电量」标记线（limit-only-battery-icon-leftovers）：该模式由系统
+    // 负责电量上限，chargeAbove 只是 App 侧持久化的陈旧配置，不代表当前生效上限；画一条绿色
+    // 标记既是完整控制模式的遗留，也会给出错误暗示。判据与填充色同读 operationMode——不另写
+    // 一套模式判据，避免"填充已是限流档位色而竖杠仍按完整控制画"的分裂。
+    BOOL showHighMarker = (self.chargeAbove < 100)
+        && [CLBatteryManager shared].operationMode != CLOperationModeLimitOnly;
     
     void (^updateBlock)(void) = ^{
         // 标记线高度和 fillView 一致
