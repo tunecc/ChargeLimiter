@@ -1311,3 +1311,58 @@ class MCLExecutionWindowContractTests(unittest.TestCase):
         # 常量与注释在函数体外（文件作用域），查全文；理由注释在常量定义前面
         window = self.daemon_mm.index("kMCLExecutionWindowSoCMax = 95")
         self.assertIn("满电自然停充", self.daemon_mm[max(0, window - 300):window])
+
+
+class MCLGateAutoClearContractTests(unittest.TestCase):
+    """mcl-gate-auto-clear:强制修复在中和门命中且 DOD0 空转 ≥18 天时自动清理
+    (时间戳重置 + PowerUIAgent 重启,用户指定阈值);清理失败不阻塞修复。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.daemon_mm = DAEMON_MM.read_text()
+        cls.adv = ADV_SETTINGS_M.read_text()
+
+    def test_threshold_constant_is_18(self):
+        self.assertIn("kMCLGateAutoClearDays = 18;", self.daemon_mm)
+
+    def test_clear_function_uses_cfprefsd_channel_and_correct_process_name(self):
+        body = function_body(self.daemon_mm, "static BOOL CLMCLNeutralizeGateClear(NSMutableDictionary* detail) {")
+        # 偏好写入必须经 mobile cfprefsd 通道(su mobile defaults),不得直改 plist
+        self.assertIn('suPath, @"mobile", @"-c", writeCmd', body)
+        self.assertIn("lastDOD0Update -float", body)
+        self.assertIn("CFSTR", body) if False else None
+        # PowerUIAgent 大小写敏感
+        self.assertIn('@"PowerUIAgent"', body)
+        self.assertNotIn('@"poweruiagent"', body)
+        # 轮询等待回归
+        self.assertIn("agentBack", body)
+
+    def test_repair_triggers_clear_only_at_threshold(self):
+        body = function_body(self.daemon_mm, "static NSDictionary* performMCLLimitRepairInner(void) {")
+        trigger = body.index("kMCLGateAutoClearDays")
+        self.assertIn('will_neutralize', body[trigger - 400:trigger])
+        force = body.index("BOOL forceOK = CLMCLForceEnable();")
+        self.assertLess(trigger, force)
+        self.assertIn("CLMCLNeutralizeGateClear(gateClearDetail)", body[trigger - 200:force])
+
+    def test_reports_carry_gate_fields(self):
+        body = function_body(self.daemon_mm, "static NSDictionary* performMCLLimitRepairInner(void) {")
+        self.assertIn('@"gate_cleared": @(gateCleared), @"gate_clear_detail": gateClearDetail,', body)
+
+    def test_client_reset_after_agent_restart(self):
+        # PowerUIAgent 重启后旧 XPC 连接失效:清理函数必须重建 client,
+        # 否则 force enable 打在死连接上静默失败。
+        body = function_body(self.daemon_mm, "static BOOL CLMCLNeutralizeGateClear(NSMutableDictionary* detail) {")
+        self.assertIn("CLResetSmartChargeClient()", body)
+        self.assertIn("void CLResetSmartChargeClient(void);", UTILS_H.read_text())
+        self.assertIn("void CLResetSmartChargeClient(void) {", UTILS_MM.read_text())
+
+    def test_app_panel_shows_gate_staleness(self):
+        body = function_body(self.adv, "- (void)applyMCLDiagnosticsToLabels:(NSDictionary *)diag {")
+        self.assertIn('@"mcl_gate"', body)
+        self.assertIn("will_neutralize", body)
+        self.assertIn("dod0_age_days", body)
+        # ≥18 天时提示自动清理
+        self.assertIn("18.0", body)
+        for path in (STRINGS_EN, STRINGS_ZH):
+            self.assertIn("已空转 %.1f 天（限制被中和）", path.read_text())

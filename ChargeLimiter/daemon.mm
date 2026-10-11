@@ -2338,6 +2338,10 @@ static const NSInteger kMCLExecutionTriggerSoC = 80;
 // （满电自然停充电流同样 <120mA），不得作为「限制生效」证据。
 static const NSInteger kMCLExecutionWindowSoCMax = 95;
 
+// 中和门自动清理阈值（mcl-gate-auto-clear，用户指定）：DOD0 空转超过 18 天且门命中时，
+// 强制修复自动执行时间戳重置。18 天给自然校准留两周窗口，超时才兜底干预。
+static const NSInteger kMCLGateAutoClearDays = 18;
+
 // 官方临时停用窗口证据（第五阶段逆向定案，固件 0x20236f898 / 0x20236f70c / 0x20237c400）：
 // PowerUISmartChargeManager 的 setTemporarilyDisabled:until:（0x20236f898）把 disabledUntil
 // （double，timeIntervalSinceReferenceDate）写进 com.apple.smartcharging.topoffprotection 域，
@@ -2442,6 +2446,81 @@ static NSDictionary* MCLMitigationGateEvidence(void) {
     ev[@"reasons"] = reasons;
     ev[@"will_neutralize"] = @(reasons.count > 0);
     return ev;
+}
+
+// 中和门自动清理（mcl-gate-auto-clear）：经 mobile 用户 cfprefsd 通道把 lastDOD0Update
+// 写为 now，killall PowerUIAgent（大小写敏感）让 loadDefaults 重新加载，轮询等待回归。
+// 每步尽力而为：任一失败返回 NO，调用方照常继续修复（归因不受影响）。
+// 通道约束：不能直改 plist（poweruiagent 经 cfprefsd 读，直改会被缓存覆盖）——真机
+// 2026-10-11 验证 su mobile defaults 写入 + killall PowerUIAgent 可解除中和门。
+static BOOL CLMCLNeutralizeGateClear(NSMutableDictionary* detail) {
+    double nowApple = [NSDate date].timeIntervalSinceReferenceDate;
+    NSString* writeCmd = [NSString stringWithFormat:
+        @"defaults write com.apple.smartcharging.topoffprotection lastDOD0Update -float %.6f",
+        nowApple];
+    NSString* jbRoot = CLDaemonJbRootPath();
+    NSMutableArray* suCandidates = [NSMutableArray arrayWithObject:@"/usr/bin/su"];
+    if (jbRoot.length > 0) {
+        [suCandidates addObject:[jbRoot stringByAppendingPathComponent:@"usr/bin/su"]];
+    }
+    NSString* suPath = nil;
+    for (NSString* candidate in suCandidates) {
+        if ([[NSFileManager defaultManager] isExecutableFileAtPath:candidate]) {
+            suPath = candidate;
+            break;
+        }
+    }
+    if (suPath == nil) {
+        detail[@"su"] = @"not_found";
+        return NO;
+    }
+    int wrc = spawn(@[suPath, @"mobile", @"-c", writeCmd], nil, nil, nil, 0, nil);
+    detail[@"write_rc"] = @(wrc);
+    // 读回校验（同一 cfprefsd 会话应读到刚写的 now）
+    NSString* readOut = nil;
+    int rrc = spawn(@[suPath, @"mobile", @"-c",
+                      @"defaults read com.apple.smartcharging.topoffprotection lastDOD0Update"],
+                    &readOut, nil, nil, 0, nil);
+    double readBack = readOut.length ? [readOut doubleValue] : 0.0;
+    detail[@"read_rc"] = @(rrc);
+    detail[@"read_back"] = @(readBack);
+    BOOL writeVerified = (rrc == 0 && fabs(readBack - nowApple) < 1.0);
+    // killall PowerUIAgent：SIGTERM 结束旧实例，launchd 立即拉回并在 loadDefaults
+    // 中加载新时间戳（真机 2026-10-11 验证此序列可解除中和门）。
+    NSMutableArray* killallCandidates = [NSMutableArray arrayWithObjects:
+        @"/usr/bin/killall", @"/bin/killall", nil];
+    if (jbRoot.length > 0) {
+        [killallCandidates addObject:[jbRoot stringByAppendingPathComponent:@"usr/bin/killall"]];
+    }
+    NSString* killallPath = nil;
+    for (NSString* candidate in killallCandidates) {
+        if ([[NSFileManager defaultManager] isExecutableFileAtPath:candidate]) {
+            killallPath = candidate;
+            break;
+        }
+    }
+    if (killallPath == nil) {
+        detail[@"killall"] = @"not_found";
+        return NO;
+    }
+    int krc = spawn(@[killallPath, @"PowerUIAgent"], nil, nil, nil, 0, nil);
+    detail[@"kill_rc"] = @(krc);
+    // 轮询等待进程回归（killall -0 探测，≤5s）
+    BOOL agentBack = NO;
+    for (int i = 0; i < 25; i++) {
+        usleep(200 * 1000);
+        int prc = spawn(@[killallPath, @"-0", @"PowerUIAgent"], nil, nil, nil, 0, nil);
+        if (prc == 0) {
+            agentBack = YES;
+            break;
+        }
+    }
+    detail[@"agent_back"] = @(agentBack);
+    detail[@"write_verified"] = @(writeVerified);
+    if (agentBack) {
+        CLResetSmartChargeClient();   // agent 已重启:旧 XPC 连接失效,重建 client
+    }
+    return writeVerified && agentBack;
 }
 
 // 物理执行层证据采样。一次 getBatInfo 调用，无额外 IO、无子进程——get_bat_info 1Hz
@@ -2778,8 +2857,24 @@ static NSDictionary* performMCLLimitRepairInner(void) {
                  @"success": @YES, @"verdict_before": verdictBefore,
                  @"before": beforeDiag, @"after": afterDiag};
     }
-    // ④ 修复序列（目标=启用）：规范化偏好 → 无条件 enableMCL（Task 3 入口，绕过读回短路）
+    // ④ 修复序列（目标=启用）：规范化偏好 → 中和门自动清理（mcl-gate-auto-clear，
+    // 用户指定阈值 18 天：门命中且 DOD0 空转超阈值时，刷新学习时间戳并重启
+    // PowerUIAgent——否则 enableMCL 会被中和为 101，42 天 DOD0 事件定案）→
+    // 无条件 enableMCL（Task 3 入口，绕过读回短路）。
     NSDictionary* normalize = MCLNormalizePrefsForRepair(beforePrefs);
+    BOOL gateCleared = NO;
+    NSMutableDictionary* gateClearDetail = [NSMutableDictionary dictionary];
+    {
+        NSDictionary* gateBefore = MCLMitigationGateEvidence();
+        if ([gateBefore[@"will_neutralize"] boolValue]
+            && [gateBefore[@"dod0_age_days"] doubleValue] >= (double)kMCLGateAutoClearDays) {
+            gateCleared = CLMCLNeutralizeGateClear(gateClearDetail);
+            appendMCLRepairCoordinationEvent(@"mcl_repair_gate_cleared",
+                                             @{ @"trigger": @"dod0_stale_auto_clear",
+                                                @"success": @(gateCleared),
+                                                @"dod0_age_days": gateBefore[@"dod0_age_days"] ?: [NSNull null] });
+        }
+    }
     BOOL forceOK = CLMCLForceEnable();
     // ⑤ 复核：层3 前后 diff + 重跑诊断（diff 出 limit/override 类整型变化 → layer3 升级 registry_diff）。
     // 修复复核必须绕过活通道 15s TTL 缓存强制刷新（forceRefresh=YES，修复轮 2 审查
@@ -2803,7 +2898,8 @@ static NSDictionary* performMCLLimitRepairInner(void) {
         return @{@"supported": @YES, @"busy": @NO, @"action": @"repaired",
                  @"success": @YES, @"verdict_before": verdictBefore, @"verdict_after": verdictAfter,
                  @"before": beforeDiag, @"after": afterDiag,
-                 @"normalize": normalize, @"force_enable_ok": @(forceOK), @"registry_diff": diff};
+                 @"normalize": normalize, @"force_enable_ok": @(forceOK), @"registry_diff": diff,
+                 @"gate_cleared": @(gateCleared), @"gate_clear_detail": gateClearDetail};
     }
     // ⑥ 失败：按 re-notes F2/F4/F5 静默分支族区分证据（gate1/gate2 写前 bail + QMax 中和 +
     // token==0 不下发 + 调用报错），给出建议并回滚 ④a 写入。判定一律用修复后快照
@@ -2934,6 +3030,7 @@ static NSDictionary* performMCLLimitRepairInner(void) {
         @"success": @NO, @"verdict_before": verdictBefore, @"verdict_after": verdictAfter,
         @"before": beforeDiag, @"after": afterDiag,
         @"normalize": normalize, @"force_enable_ok": @(forceOK), @"registry_diff": diff,
+        @"gate_cleared": @(gateCleared), @"gate_clear_detail": gateClearDetail,
         @"failure_branch": branch, @"advice": advice,
         @"rollback": @{@"attempted": @(rollbackAttempted), @"ok": @(rollbackOK),
                        @"failed": @(rollbackAttempted && !rollbackOK), @"snapshot": snapshotValues},

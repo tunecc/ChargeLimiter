@@ -3914,14 +3914,21 @@ int spawnDaemonCLIVerb_C(NSArray<NSString*>* verbArgs) {
 - (BOOL)disableMCL:(NSError**)err;
 @end
 
+static PowerUISmartChargeClient* g_smartChargeClient = nil;
 static PowerUISmartChargeClient* getSmartChargeClient() {
-    static PowerUISmartChargeClient* client = nil;
-    if (client == nil) {
+    if (g_smartChargeClient == nil) {
         NSBundle* b = [NSBundle bundleWithPath:@"/System/Library/PrivateFrameworks/PowerUI.framework"];
         [b load];
-        client = [[objc_getClass("PowerUISmartChargeClient") alloc] initWithClientName:@"Settings"];
+        g_smartChargeClient = [[objc_getClass("PowerUISmartChargeClient") alloc] initWithClientName:@"Settings"];
     }
-    return client;
+    return g_smartChargeClient;
+}
+
+// PowerUIAgent 重启后旧 NSXPCConnection 失效:mcl-gate-auto-clear 清理流程在
+// killall PowerUIAgent 之后必须调用本函数重建 client,否则后续 force enable
+// 打在死连接上静默失败。
+void CLResetSmartChargeClient(void) {
+    g_smartChargeClient = nil;
 }
 
 int getSmartChargeStatus() {

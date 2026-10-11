@@ -557,3 +557,6 @@ Off: stop all control and restore the system state.";
 /* 仅限流电池图标（limit-only-battery-icon-visuals）：主页模拟电池图标的状态标签文案 */
 "限流中 · %@" = "Limiting · %@";
 "限流未开启" = "Limit Not Active";
+"已空转 %.1f 天（限制被中和）" = "Stale for %.1f days (limit being neutralized)";
+"；点「强制修复 80% 限制」将自动清理" = "; tap Force Repair 80% Limit to auto-clear";
+"正常（空转 %.1f 天）" = "Normal (stale %.1f days)";

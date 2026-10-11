@@ -1137,6 +1137,8 @@ static const NSInteger CLAdvAccChargeLPMTag = 405;
     [mclCard addSeparator];
     [self addDiagnosticRowToCard:mclCard key:@"mcl_l3" icon:@"waveform.path" title:CLL(@"执行层证据") color:[UIColor systemOrangeColor]];
     [mclCard addSeparator];
+    [self addDiagnosticRowToCard:mclCard key:@"mcl_gate" icon:@"gauge.with.needle" title:CLL(@"计量数据空转") color:[UIColor systemPurpleColor]];
+    [mclCard addSeparator];
     [mclCard addPickerRowWithIcon:@"doc.on.doc"
                             title:CLL(@"复制 MCL 诊断报告")
                             value:CLL(@"复制")
@@ -1899,7 +1901,7 @@ static const NSInteger CLAdvAccChargeLPMTag = 405;
 - (void)applyMCLDiagnosticsToLabels:(NSDictionary *)diag {
     if (![diag[@"supported"] boolValue]) {
         [self updateDiagnosticValue:CLL(@"不支持") forKey:@"mcl_verdict"];
-        for (NSString *key in @[@"mcl_domain", @"mcl_l1_feature", @"mcl_l1_token", @"mcl_l1_limit", @"mcl_l2", @"mcl_l3"]) {
+        for (NSString *key in @[@"mcl_domain", @"mcl_l1_feature", @"mcl_l1_token", @"mcl_l1_limit", @"mcl_l2", @"mcl_l3", @"mcl_gate"]) {
             [self updateDiagnosticValue:@"--" forKey:key];
         }
         return;
@@ -1922,6 +1924,24 @@ static const NSInteger CLAdvAccChargeLPMTag = 405;
                     layer3[@"evidence_grade"] ?: @"--",
                     [layer3[@"present"] boolValue] ? @" (present)" : @""];
     [self updateDiagnosticValue:l3 forKey:@"mcl_l3"];
+    // mcl-gate-auto-clear:中和门状态 + 计量数据空转时长(用户可读)
+    NSDictionary *gate = [diag[@"mitigation_gate"] isKindOfClass:[NSDictionary class]] ? diag[@"mitigation_gate"] : nil;
+    if (gate == nil) {
+        [self updateDiagnosticValue:@"--" forKey:@"mcl_gate"];
+        return;
+    }
+    BOOL neutralized = [gate[@"will_neutralize"] boolValue];
+    double dod0Age = [gate[@"dod0_age_days"] doubleValue];
+    if (neutralized) {
+        NSString *gateText = [NSString stringWithFormat:CLL(@"已空转 %.1f 天（限制被中和）"), dod0Age];
+        if (dod0Age >= 18.0) {
+            gateText = [gateText stringByAppendingFormat:@"%@", CLL(@"；点「强制修复 80% 限制」将自动清理")];
+        }
+        [self updateDiagnosticValue:gateText forKey:@"mcl_gate"];
+    } else {
+        NSString *gateText = [NSString stringWithFormat:CLL(@"正常（空转 %.1f 天）"), dod0Age];
+        [self updateDiagnosticValue:gateText forKey:@"mcl_gate"];
+    }
 }
 
 - (void)copyMCLDiagnosticsTapped:(UITapGestureRecognizer *)tap {

@@ -144,6 +144,8 @@ BOOL CLMCLForceEnable(void);
 BOOL CLMCLForceDisable(void);
 // 从自身 exe 截取 .jbroot-XXX 前缀（roothide launchd plist 候选路径推导用；非 roothide 返回 @""）
 NSString* CLDaemonJbRootPath(void);
+// PowerUIAgent 重启后重建 PowerUISmartChargeClient(mcl-gate-auto-clear 清理流程专用)
+void CLResetSmartChargeClient(void);
 
 /* ---------------- App ---------------- */
 id getlocalKV(NSString* key);
