@@ -1460,3 +1460,33 @@ class MCLGateAutoClearContractTests(unittest.TestCase):
         self.assertIn('CLL(@"正常")', branch)
         for path in (STRINGS_EN, STRINGS_ZH):
             self.assertIn('"已空转（限制被中和）"', path.read_text())
+
+    def test_threshold_comparison_direction(self):
+        # 只锁定「调用先于 force enable」不够：把 >= 翻成 < 仍能通过。这里锁定方向和常量。
+        body = function_body(self.daemon_mm, "static NSDictionary* performMCLLimitRepairInner(void) {")
+        self.assertIn(
+            '[gateBefore[@"dod0_age_days"] doubleValue] >= (double)kMCLGateAutoClearDays', body)
+        self.assertNotIn(
+            '[gateBefore[@"dod0_age_days"] doubleValue] < (double)kMCLGateAutoClearDays', body)
+
+    def test_agent_gone_wait_is_a_real_poll(self):
+        # 只校验文本顺序不够：把整段等待换成 BOOL agentGone = YES; 仍能通过。
+        # 这里要求「等待段」内部确实有循环、killall -0 探测和 sleep。
+        body = function_body(self.daemon_mm, "static BOOL CLMCLNeutralizeGateClear(NSMutableDictionary* detail) {")
+        wait = body[body.index("BOOL agentGone = NO;"):body.index('detail[@"agent_gone"]')]
+        self.assertIn("for (int i = 0; i < 25; i++)", wait)
+        self.assertIn('@[killallPath, @"-0", @"PowerUIAgent"]', wait)
+        self.assertIn("usleep", wait)
+
+    def test_residual_gate_reasons_get_specific_message(self):
+        # 清理只刷新 DOD0；QMax/满充仍过期时不能显示「DOD0 已 X 天」或「满 18 天后再点」。
+        body = function_body(self.adv, "- (NSString *)mclRepairResultMessage:(NSDictionary *)result {")
+        branch = braced_block(
+            body, body.index('if ([branch isEqualToString:@"engage_neutralized_mitigation"])'))
+        self.assertIn("residual_reasons", branch)
+        self.assertIn("if ([residual isKindOfClass:[NSArray class]] && residual.count > 0)", branch)
+        self.assertIn("DOD0 数据已刷新，但 QMax 或满充判据仍然过期", branch)
+        # 残余判据分支必须先 return，不能与 <18 天提示同时出现
+        self.assertLess(branch.index("residual_reasons"), branch.index("< 18.0"))
+        for path in (STRINGS_EN, STRINGS_ZH):
+            self.assertIn('"DOD0 数据已刷新，但 QMax 或满充判据仍然过期', path.read_text())

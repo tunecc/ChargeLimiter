@@ -2054,6 +2054,14 @@ static const NSInteger CLAdvAccChargeLPMTag = 405;
     if ([branch isEqualToString:@"engage_neutralized_mitigation"]) {
         msg = [msg stringByAppendingFormat:@"\n%@", CLL(@"电池校准数据已过期（DOD0/QMax 超阈值），系统在限制生效前会故意先充满校准。请先关闭 80% 上限，把电池用到 30% 以下并静置半小时，再充满一次到 100%，然后重新开启 80% 上限并拔插一次电源。")];
         NSDictionary *gate = result[@"after"][@"mitigation_gate"] ?: result[@"before"][@"mitigation_gate"];
+        // 清理只刷新 DOD0：若 QMax/满充判据仍过期，门仍会被中和。此时不能显示
+        // 「DOD0 已 X 天」和「满 18 天后再点」——两者都与真实原因不符。
+        NSArray *residual = result[@"gate_clear_detail"][@"gate_after"][@"residual_reasons"];
+        if ([residual isKindOfClass:[NSArray class]] && residual.count > 0) {
+            msg = [msg stringByAppendingFormat:@"\n%@",
+                   CLL(@"DOD0 数据已刷新，但 QMax 或满充判据仍然过期，限制仍会被中和；请按上面的校准流程完成一次满充校准。")];
+            return msg;
+        }
         if ([gate isKindOfClass:[NSDictionary class]] && gate[@"dod0_age_days"] != nil) {
             msg = [msg stringByAppendingFormat:@"\n%@",
                    [NSString stringWithFormat:CLL(@"当前 DOD0 已 %.1f 天未校准（阈值 3 天）。"), [gate[@"dod0_age_days"] doubleValue]]];
