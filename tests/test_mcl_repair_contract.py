@@ -1376,8 +1376,8 @@ class MCLGateAutoClearContractTests(unittest.TestCase):
         self.assertIn('@"mcl_gate"', body)
         self.assertIn("will_neutralize", body)
         self.assertIn("dod0_age_days", body)
-        # ≥18 天时提示自动清理
-        self.assertIn("18.0", body)
+        # ≥18 天时面板追加自动清理提示（条件方向必须与 <18 天归因分支相反）
+        self.assertIn("dod0Age >= 18.0", body)
         for path in (STRINGS_EN, STRINGS_ZH):
             self.assertIn("已空转 %.1f 天（限制被中和）", path.read_text())
 
@@ -1417,7 +1417,9 @@ class MCLGateAutoClearContractTests(unittest.TestCase):
         branch = braced_block(body, marker)
         self.assertIn("当前 DOD0 已 %.1f 天未校准（阈值 3 天）。", branch)
         self.assertIn("空转满 18 天后再点「强制修复 80% 限制」将自动清理。", branch)
-        self.assertIn(">= 18.0", branch)
+        # 提示只属于 <18 天分支：≥18 天时强制修复本就会清理，再提示「满 18 天后」是错的。
+        self.assertIn("< 18.0", branch)
+        self.assertNotIn(">= 18.0", branch)
 
     def test_gate_panel_title_localized(self):
         # 标题键缺失时 CLLocalizedString 回退 key，英文界面会显示中文。
@@ -1427,3 +1429,34 @@ class MCLGateAutoClearContractTests(unittest.TestCase):
             self.assertIn('"计量数据空转"', path.read_text())
         for path in (STRINGS_EN, STRINGS_ZH):
             self.assertIn('"空转满 18 天后再点「强制修复 80% 限制」将自动清理。"', path.read_text())
+
+    def test_tool_candidates_cover_rootless_layout(self):
+        # rootless 的 daemon 位于 /var/jb，而 CLDaemonJbRootPath() 只识别 .jbroot-（roothide）；
+        # su/defaults/killall 必须显式包含 /var/jb 候选，否则清理在 rootless 上恒 not_found。
+        body = function_body(self.daemon_mm, "static BOOL CLMCLNeutralizeGateClear(NSMutableDictionary* detail) {")
+        self.assertIn('@"/var/jb/usr/bin/su"', body)
+        self.assertIn('@"/var/jb/usr/bin/defaults"', body)
+        self.assertIn('@"/var/jb/usr/bin/killall"', body)
+
+    def test_agent_restart_waits_for_old_process_exit(self):
+        # 必须先确认旧 PowerUIAgent 退出，再等 launchd 拉回；否则首个采样命中正在
+        # 退出的旧进程，agent_back 会假阳性。
+        body = function_body(self.daemon_mm, "static BOOL CLMCLNeutralizeGateClear(NSMutableDictionary* detail) {")
+        self.assertIn('detail[@"agent_gone"]', body)
+        self.assertLess(body.index("agentGone = YES"), body.index("agentBack = YES"))
+        self.assertIn("if (agentGone)", body)
+
+    def test_killall_missing_records_write_verified(self):
+        # killall 缺失时提前 return，报告仍应带上已完成的写回校验结果。
+        body = function_body(self.daemon_mm, "static BOOL CLMCLNeutralizeGateClear(NSMutableDictionary* detail) {")
+        branch = braced_block(body, body.index("if (killallPath == nil)"))
+        self.assertIn('detail[@"write_verified"]', branch)
+
+    def test_panel_handles_missing_dod0_age(self):
+        # 纯 QMax/满充命中时域里没有 DOD0 数据，面板不能伪造「0.0 天」。
+        body = function_body(self.adv, "- (void)applyMCLDiagnosticsToLabels:(NSDictionary *)diag {")
+        branch = braced_block(body, body.index('gate[@"dod0_age_days"] == nil'))
+        self.assertIn("已空转（限制被中和）", branch)
+        self.assertIn('CLL(@"正常")', branch)
+        for path in (STRINGS_EN, STRINGS_ZH):
+            self.assertIn('"已空转（限制被中和）"', path.read_text())

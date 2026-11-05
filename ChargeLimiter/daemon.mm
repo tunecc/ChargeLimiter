@@ -2456,7 +2456,10 @@ static NSDictionary* MCLMitigationGateEvidence(void) {
 static BOOL CLMCLNeutralizeGateClear(NSMutableDictionary* detail) {
     double nowApple = [NSDate date].timeIntervalSinceReferenceDate;
     NSString* jbRoot = CLDaemonJbRootPath();
-    NSMutableArray* suCandidates = [NSMutableArray arrayWithObject:@"/usr/bin/su"];
+    // 三种 jailbreak 布局都探测：rootless 的 /var/jb、roothide 的 .jbroot-、rootful 直通。
+    // 只加 /usr/bin 会让 rootless/TrollStore 直接 su not_found，清理永远不触发。
+    NSMutableArray* suCandidates = [NSMutableArray arrayWithObjects:
+        @"/var/jb/usr/bin/su", @"/usr/bin/su", nil];
     if (jbRoot.length > 0) {
         [suCandidates addObject:[jbRoot stringByAppendingPathComponent:@"usr/bin/su"]];
     }
@@ -2474,7 +2477,7 @@ static BOOL CLMCLNeutralizeGateClear(NSMutableDictionary* detail) {
     // defaults 同样按绝对路径探测：rootless/roothide 下守护进程的 PATH 不含 /usr/bin，
     // 只写裸命令名会静默 not found。
     NSMutableArray* defaultsCandidates = [NSMutableArray arrayWithObjects:
-        @"/usr/bin/defaults", @"/bin/defaults", nil];
+        @"/var/jb/usr/bin/defaults", @"/usr/bin/defaults", @"/bin/defaults", nil];
     if (jbRoot.length > 0) {
         [defaultsCandidates addObject:[jbRoot stringByAppendingPathComponent:@"usr/bin/defaults"]];
     }
@@ -2516,6 +2519,7 @@ static BOOL CLMCLNeutralizeGateClear(NSMutableDictionary* detail) {
     // killall PowerUIAgent：SIGTERM 结束旧实例，launchd 立即拉回并在 loadDefaults
     // 中加载新时间戳（真机 2026-10-11 验证此序列可解除中和门）。
     NSMutableArray* killallCandidates = [NSMutableArray arrayWithObjects:
+        @"/var/jb/usr/bin/killall", @"/var/jb/bin/killall",
         @"/usr/bin/killall", @"/bin/killall", nil];
     if (jbRoot.length > 0) {
         [killallCandidates addObject:[jbRoot stringByAppendingPathComponent:@"usr/bin/killall"]];
@@ -2529,18 +2533,33 @@ static BOOL CLMCLNeutralizeGateClear(NSMutableDictionary* detail) {
     }
     if (killallPath == nil) {
         detail[@"killall"] = @"not_found";
+        detail[@"write_verified"] = @(writeVerified);
         return NO;
     }
     int krc = spawn(@[killallPath, @"PowerUIAgent"], nil, nil, nil, 0, nil);
     detail[@"kill_rc"] = @(krc);
-    // 轮询等待进程回归（killall -0 探测，≤5s）
-    BOOL agentBack = NO;
+    // 先确认旧实例确实退出（killall -0 失败），再等 launchd 拉回——否则首个采样可能
+    // 命中正在退出的旧进程，把 agent_back 误判为已回归。
+    BOOL agentGone = NO;
     for (int i = 0; i < 25; i++) {
-        usleep(200 * 1000);
         int prc = spawn(@[killallPath, @"-0", @"PowerUIAgent"], nil, nil, nil, 0, nil);
-        if (prc == 0) {
-            agentBack = YES;
+        if (prc != 0) {
+            agentGone = YES;
             break;
+        }
+        usleep(200 * 1000);
+    }
+    detail[@"agent_gone"] = @(agentGone);
+    // 再轮询等待进程回归（≤5s）
+    BOOL agentBack = NO;
+    if (agentGone) {
+        for (int i = 0; i < 25; i++) {
+            usleep(200 * 1000);
+            int prc = spawn(@[killallPath, @"-0", @"PowerUIAgent"], nil, nil, nil, 0, nil);
+            if (prc == 0) {
+                agentBack = YES;
+                break;
+            }
         }
     }
     detail[@"agent_back"] = @(agentBack);

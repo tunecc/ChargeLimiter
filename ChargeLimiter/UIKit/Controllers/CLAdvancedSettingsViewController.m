@@ -1931,6 +1931,12 @@ static const NSInteger CLAdvAccChargeLPMTag = 405;
         return;
     }
     BOOL neutralized = [gate[@"will_neutralize"] boolValue];
+    if (gate[@"dod0_age_days"] == nil) {
+        // 纯 QMax/满充判据命中（域里没有 DOD0 数据）时不伪造「0.0 天」。
+        [self updateDiagnosticValue:(neutralized ? CLL(@"已空转（限制被中和）") : CLL(@"正常"))
+                            forKey:@"mcl_gate"];
+        return;
+    }
     double dod0Age = [gate[@"dod0_age_days"] doubleValue];
     if (neutralized) {
         NSString *gateText = [NSString stringWithFormat:CLL(@"已空转 %.1f 天（限制被中和）"), dod0Age];
@@ -2051,7 +2057,7 @@ static const NSInteger CLAdvAccChargeLPMTag = 405;
         if ([gate isKindOfClass:[NSDictionary class]] && gate[@"dod0_age_days"] != nil) {
             msg = [msg stringByAppendingFormat:@"\n%@",
                    [NSString stringWithFormat:CLL(@"当前 DOD0 已 %.1f 天未校准（阈值 3 天）。"), [gate[@"dod0_age_days"] doubleValue]]];
-            if ([gate[@"dod0_age_days"] doubleValue] >= 18.0) {
+            if ([gate[@"dod0_age_days"] doubleValue] < 18.0) {
                 msg = [msg stringByAppendingFormat:@"\n%@",
                        CLL(@"空转满 18 天后再点「强制修复 80% 限制」将自动清理。")];
             }
