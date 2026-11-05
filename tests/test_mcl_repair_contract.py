@@ -1498,3 +1498,17 @@ class MCLGateAutoClearContractTests(unittest.TestCase):
         for path in (STRINGS_EN, STRINGS_ZH):
             self.assertIn('"DOD0 数据已刷新，但 QMax 或满充判据仍然过期', path.read_text())
             self.assertIn('"自动清理未成功', path.read_text())
+
+    def test_gate_clear_failure_does_not_block_force_enable(self):
+        # Spec B2：清理任一步失败不得影响 force enable 照常执行。
+        # 清理块内不得提前 return，force enable 也不得被 gateCleared 条件包住。
+        body = function_body(self.daemon_mm, "static NSDictionary* performMCLLimitRepairInner(void) {")
+        block = braced_block(body, body.index('if ([gateBefore[@"will_neutralize"] boolValue]'))
+        self.assertIn("CLMCLNeutralizeGateClear(gateClearDetail)", block)
+        self.assertNotIn("return", block)
+        clear_at = body.index("CLMCLNeutralizeGateClear(gateClearDetail)")
+        force_at = body.index("BOOL forceOK = CLMCLForceEnable();")
+        self.assertLess(clear_at, force_at)
+        between = body[clear_at:force_at]
+        self.assertNotIn("if (gateCleared)", between)
+        self.assertNotIn("if (!gateCleared)", between)
