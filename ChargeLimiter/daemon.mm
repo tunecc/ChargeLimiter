@@ -2455,9 +2455,6 @@ static NSDictionary* MCLMitigationGateEvidence(void) {
 // 2026-10-11 验证 su mobile defaults 写入 + killall PowerUIAgent 可解除中和门。
 static BOOL CLMCLNeutralizeGateClear(NSMutableDictionary* detail) {
     double nowApple = [NSDate date].timeIntervalSinceReferenceDate;
-    NSString* writeCmd = [NSString stringWithFormat:
-        @"defaults write com.apple.smartcharging.topoffprotection lastDOD0Update -float %.6f",
-        nowApple];
     NSString* jbRoot = CLDaemonJbRootPath();
     NSMutableArray* suCandidates = [NSMutableArray arrayWithObject:@"/usr/bin/su"];
     if (jbRoot.length > 0) {
@@ -2474,17 +2471,48 @@ static BOOL CLMCLNeutralizeGateClear(NSMutableDictionary* detail) {
         detail[@"su"] = @"not_found";
         return NO;
     }
+    // defaults 同样按绝对路径探测：rootless/roothide 下守护进程的 PATH 不含 /usr/bin，
+    // 只写裸命令名会静默 not found。
+    NSMutableArray* defaultsCandidates = [NSMutableArray arrayWithObjects:
+        @"/usr/bin/defaults", @"/bin/defaults", nil];
+    if (jbRoot.length > 0) {
+        [defaultsCandidates addObject:[jbRoot stringByAppendingPathComponent:@"usr/bin/defaults"]];
+    }
+    NSString* defaultsPath = nil;
+    for (NSString* candidate in defaultsCandidates) {
+        if ([[NSFileManager defaultManager] isExecutableFileAtPath:candidate]) {
+            defaultsPath = candidate;
+            break;
+        }
+    }
+    if (defaultsPath == nil) {
+        detail[@"defaults"] = @"not_found";
+        return NO;
+    }
+    NSString* readCmd = [NSString stringWithFormat:
+        @"%@ read com.apple.smartcharging.topoffprotection lastDOD0Update", defaultsPath];
+    // 写前值：用于证明时间戳确实被刷新，而不是「本来就接近 now」。
+    NSString* beforeOut = nil;
+    int brc = spawn(@[suPath, @"mobile", @"-c", readCmd], &beforeOut, nil, nil, 0, nil);
+    double beforeValue = (brc == 0 && beforeOut.length > 0) ? [beforeOut doubleValue] : 0.0;
+    detail[@"read_before"] = @(beforeValue);
+    NSString* writeCmd = [NSString stringWithFormat:
+        @"%@ write com.apple.smartcharging.topoffprotection lastDOD0Update -float %.6f",
+        defaultsPath, nowApple];
     int wrc = spawn(@[suPath, @"mobile", @"-c", writeCmd], nil, nil, nil, 0, nil);
     detail[@"write_rc"] = @(wrc);
-    // 读回校验（同一 cfprefsd 会话应读到刚写的 now）
+    // 读回校验（同一 cfprefsd 会话应读到刚写的 now）。
+    // 精度约束：Apple 纪元量级（约 8.15e8）下 `-float` 只有 float32 精度（ULP≈64s），
+    // `defaults read` 又只打印 7 位有效数字（≈10s 粒度）；用亚秒容差会几乎恒判失败。
+    // 这里要求「与 now 相差 <300s」且「严格大于写前值」，足以证明刷新已落盘。
     NSString* readOut = nil;
-    int rrc = spawn(@[suPath, @"mobile", @"-c",
-                      @"defaults read com.apple.smartcharging.topoffprotection lastDOD0Update"],
-                    &readOut, nil, nil, 0, nil);
+    int rrc = spawn(@[suPath, @"mobile", @"-c", readCmd], &readOut, nil, nil, 0, nil);
     double readBack = readOut.length ? [readOut doubleValue] : 0.0;
     detail[@"read_rc"] = @(rrc);
     detail[@"read_back"] = @(readBack);
-    BOOL writeVerified = (rrc == 0 && fabs(readBack - nowApple) < 1.0);
+    BOOL writeVerified = (wrc == 0 && rrc == 0 && readBack > 0.0 &&
+                          fabs(readBack - nowApple) < 300.0 &&
+                          (beforeValue <= 0.0 || readBack > beforeValue + 1.0));
     // killall PowerUIAgent：SIGTERM 结束旧实例，launchd 立即拉回并在 loadDefaults
     // 中加载新时间戳（真机 2026-10-11 验证此序列可解除中和门）。
     NSMutableArray* killallCandidates = [NSMutableArray arrayWithObjects:
@@ -2869,6 +2897,22 @@ static NSDictionary* performMCLLimitRepairInner(void) {
         if ([gateBefore[@"will_neutralize"] boolValue]
             && [gateBefore[@"dod0_age_days"] doubleValue] >= (double)kMCLGateAutoClearDays) {
             gateCleared = CLMCLNeutralizeGateClear(gateClearDetail);
+            // 清理只刷新 DOD0 判据；QMax/满充判据仍可能命中。如实上报清理后的门状态，
+            // 避免把「步骤成功」误报成「门已失效」。
+            NSArray* reasonsBefore = [gateBefore[@"reasons"] isKindOfClass:[NSArray class]]
+                ? gateBefore[@"reasons"] : @[];
+            NSMutableArray* residualReasons = [NSMutableArray array];
+            for (NSDictionary* reason in reasonsBefore) {
+                if ([reason isKindOfClass:[NSDictionary class]]
+                    && ![reason[@"gate"] isEqualToString:@"dod0_stale"]) {
+                    [residualReasons addObject:reason];
+                }
+            }
+            gateClearDetail[@"gate_after"] = @{
+                @"will_neutralize": @(gateCleared ? residualReasons.count > 0
+                                                  : [gateBefore[@"will_neutralize"] boolValue]),
+                @"residual_reasons": residualReasons,
+            };
             appendMCLRepairCoordinationEvent(@"mcl_repair_gate_cleared",
                                              @{ @"trigger": @"dod0_stale_auto_clear",
                                                 @"success": @(gateCleared),

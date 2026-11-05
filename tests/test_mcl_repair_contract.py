@@ -27,6 +27,20 @@ def function_body(source: str, signature: str) -> str:
     raise AssertionError(f"unterminated function: {signature}")
 
 
+def braced_block(source: str, start: int) -> str:
+    """从 start 所在的花括号开始，按配平返回该块的正文（用于界定 if 分支）。"""
+    brace = source.index("{", start)
+    depth = 0
+    for index in range(brace, len(source)):
+        if source[index] == "{":
+            depth += 1
+        elif source[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return source[brace + 1:index]
+    raise AssertionError("unterminated block")
+
+
 class MCLPrefsContractTests(unittest.TestCase):
     """任务 2.1：层1 偏好读取层——白名单键、Missing/ReadFailed 语义、域扫描。"""
 
@@ -1366,3 +1380,50 @@ class MCLGateAutoClearContractTests(unittest.TestCase):
         self.assertIn("18.0", body)
         for path in (STRINGS_EN, STRINGS_ZH):
             self.assertIn("已空转 %.1f 天（限制被中和）", path.read_text())
+
+    def test_readback_verification_tolerates_float_precision(self):
+        # Apple 纪元量级（约 8.15e8）下 `defaults write -float` 只有 float32 精度
+        # （ULP≈64s），`defaults read` 又只打印 7 位有效数字；亚秒容差会让写回校验
+        # 几乎恒为 false，进而 gate_cleared 恒为 false（A1 验收失败的根因）。
+        body = function_body(self.daemon_mm, "static BOOL CLMCLNeutralizeGateClear(NSMutableDictionary* detail) {")
+        self.assertIn("fabs(readBack - nowApple) < 300.0", body)
+        self.assertNotIn("fabs(readBack - nowApple) < 1.0", body)
+        # 还必须证明时间戳确实被刷新，而不是「本来就接近 now」
+        self.assertIn("readBack > beforeValue + 1.0", body)
+
+    def test_defaults_resolved_by_absolute_path(self):
+        # rootless/roothide 下守护进程 PATH 不含 /usr/bin；defaults 必须像 su/killall
+        # 一样按绝对路径探测，读写命令都走探测结果。
+        body = function_body(self.daemon_mm, "static BOOL CLMCLNeutralizeGateClear(NSMutableDictionary* detail) {")
+        self.assertIn('@"/usr/bin/defaults"', body)
+        self.assertIn("defaultsPath", body)
+        self.assertIn('@"%@ write com.apple.smartcharging.topoffprotection lastDOD0Update -float %.6f"', body)
+        self.assertIn('@"%@ read com.apple.smartcharging.topoffprotection lastDOD0Update"', body)
+        self.assertNotIn('@"defaults write', body)
+
+    def test_gate_after_reports_residual_reasons(self):
+        # 清理只重置 DOD0；QMax/满充判据仍可能命中。报告必须如实区分
+        # 「清理步骤成功」与「门已失效（will_neutralize=false）」。
+        body = function_body(self.daemon_mm, "static NSDictionary* performMCLLimitRepairInner(void) {")
+        self.assertIn('gateClearDetail[@"gate_after"]', body)
+        self.assertIn('@"residual_reasons"', body)
+        self.assertIn("dod0_stale", body)
+        self.assertIn('@"will_neutralize"', body)
+
+    def test_below_threshold_hint_in_attribution_branch(self):
+        # Spec B3：<18 天分支既要保留既有校准建议，也要提示「满 18 天后自动清理」。
+        body = function_body(self.adv, "- (NSString *)mclRepairResultMessage:(NSDictionary *)result {")
+        marker = body.index('if ([branch isEqualToString:@"engage_neutralized_mitigation"])')
+        branch = braced_block(body, marker)
+        self.assertIn("当前 DOD0 已 %.1f 天未校准（阈值 3 天）。", branch)
+        self.assertIn("空转满 18 天后再点「强制修复 80% 限制」将自动清理。", branch)
+        self.assertIn(">= 18.0", branch)
+
+    def test_gate_panel_title_localized(self):
+        # 标题键缺失时 CLLocalizedString 回退 key，英文界面会显示中文。
+        body = function_body(self.adv, "- (void)setupContent {")
+        self.assertIn('CLL(@"计量数据空转")', body)
+        for path in (STRINGS_EN, STRINGS_ZH):
+            self.assertIn('"计量数据空转"', path.read_text())
+        for path in (STRINGS_EN, STRINGS_ZH):
+            self.assertIn('"空转满 18 天后再点「强制修复 80% 限制」将自动清理。"', path.read_text())

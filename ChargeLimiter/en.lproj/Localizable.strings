@@ -560,3 +560,7 @@ Off: stop all control and restore the system state.";
 "已空转 %.1f 天（限制被中和）" = "Stale for %.1f days (limit being neutralized)";
 "；点「强制修复 80% 限制」将自动清理" = "; tap Force Repair 80% Limit to auto-clear";
 "正常（空转 %.1f 天）" = "Normal (stale %.1f days)";
+
+/* 中和门自动清理（mcl-gate-auto-clear）：诊断面板行标题与 <18 天分支提示 */
+"计量数据空转" = "Stale Metering Data";
+"空转满 18 天后再点「强制修复 80% 限制」将自动清理。" = "After 18 days of staleness, tapping Force Repair 80% Limit will auto-clear it.";

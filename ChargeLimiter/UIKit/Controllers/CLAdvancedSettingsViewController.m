@@ -2051,6 +2051,10 @@ static const NSInteger CLAdvAccChargeLPMTag = 405;
         if ([gate isKindOfClass:[NSDictionary class]] && gate[@"dod0_age_days"] != nil) {
             msg = [msg stringByAppendingFormat:@"\n%@",
                    [NSString stringWithFormat:CLL(@"当前 DOD0 已 %.1f 天未校准（阈值 3 天）。"), [gate[@"dod0_age_days"] doubleValue]]];
+            if ([gate[@"dod0_age_days"] doubleValue] >= 18.0) {
+                msg = [msg stringByAppendingFormat:@"\n%@",
+                       CLL(@"空转满 18 天后再点「强制修复 80% 限制」将自动清理。")];
+            }
         }
         return msg;
     }
