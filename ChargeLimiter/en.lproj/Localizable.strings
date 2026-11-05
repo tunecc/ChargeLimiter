@@ -566,3 +566,4 @@ Off: stop all control and restore the system state.";
 "已空转（限制被中和）" = "Stale (limit being neutralized)";
 "空转满 18 天后再点「强制修复 80% 限制」将自动清理。" = "After 18 days of staleness, tapping Force Repair 80% Limit will auto-clear it.";
 "DOD0 数据已刷新，但 QMax 或满充判据仍然过期，限制仍会被中和；请按上面的校准流程完成一次满充校准。" = "DOD0 data was refreshed, but the QMax or full-charge criterion is still stale, so the limit will still be neutralized. Complete a full-charge calibration using the steps above.";
+"自动清理未成功（写入或 PowerUIAgent 重启未确认），限制仍可能被中和；请按上面的校准流程手动处理。" = "Auto-clear did not succeed (preference write or PowerUIAgent restart was not confirmed), so the limit may still be neutralized. Follow the calibration steps above manually.";

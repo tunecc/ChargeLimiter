@@ -1480,13 +1480,21 @@ class MCLGateAutoClearContractTests(unittest.TestCase):
 
     def test_residual_gate_reasons_get_specific_message(self):
         # 清理只刷新 DOD0；QMax/满充仍过期时不能显示「DOD0 已 X 天」或「满 18 天后再点」。
+        # 清理失败时更不能声称「DOD0 已刷新」。
         body = function_body(self.adv, "- (NSString *)mclRepairResultMessage:(NSDictionary *)result {")
         branch = braced_block(
             body, body.index('if ([branch isEqualToString:@"engage_neutralized_mitigation"])'))
-        self.assertIn("residual_reasons", branch)
-        self.assertIn("if ([residual isKindOfClass:[NSArray class]] && residual.count > 0)", branch)
-        self.assertIn("DOD0 数据已刷新，但 QMax 或满充判据仍然过期", branch)
-        # 残余判据分支必须先 return，不能与 <18 天提示同时出现
-        self.assertLess(branch.index("residual_reasons"), branch.index("< 18.0"))
+        fail_at = branch.index("if (!gateCleared && clearDetail.count > 0)")
+        resid_at = branch.index("if (gateCleared && hasResidual)")
+        fail_block = braced_block(branch, fail_at)
+        resid_block = braced_block(branch, resid_at)
+        self.assertIn("自动清理未成功", fail_block)
+        self.assertIn("return msg;", fail_block)
+        self.assertIn("DOD0 数据已刷新，但 QMax 或满充判据仍然过期", resid_block)
+        self.assertIn("return msg;", resid_block)
+        # 失败分支先于残余分支，两者都先于 <18 天提示
+        self.assertLess(fail_at, resid_at)
+        self.assertLess(resid_at, branch.index("< 18.0"))
         for path in (STRINGS_EN, STRINGS_ZH):
             self.assertIn('"DOD0 数据已刷新，但 QMax 或满充判据仍然过期', path.read_text())
+            self.assertIn('"自动清理未成功', path.read_text())

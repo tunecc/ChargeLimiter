@@ -2056,8 +2056,17 @@ static const NSInteger CLAdvAccChargeLPMTag = 405;
         NSDictionary *gate = result[@"after"][@"mitigation_gate"] ?: result[@"before"][@"mitigation_gate"];
         // 清理只刷新 DOD0：若 QMax/满充判据仍过期，门仍会被中和。此时不能显示
         // 「DOD0 已 X 天」和「满 18 天后再点」——两者都与真实原因不符。
-        NSArray *residual = result[@"gate_clear_detail"][@"gate_after"][@"residual_reasons"];
-        if ([residual isKindOfClass:[NSArray class]] && residual.count > 0) {
+        NSDictionary *clearDetail = result[@"gate_clear_detail"];
+        BOOL gateCleared = [result[@"gate_cleared"] boolValue];
+        NSArray *residual = clearDetail[@"gate_after"][@"residual_reasons"];
+        BOOL hasResidual = [residual isKindOfClass:[NSArray class]] && residual.count > 0;
+        // 触发过清理但未成功：不能声称「DOD0 已刷新」。
+        if (!gateCleared && clearDetail.count > 0) {
+            msg = [msg stringByAppendingFormat:@"\n%@",
+                   CLL(@"自动清理未成功（写入或 PowerUIAgent 重启未确认），限制仍可能被中和；请按上面的校准流程手动处理。")];
+            return msg;
+        }
+        if (gateCleared && hasResidual) {
             msg = [msg stringByAppendingFormat:@"\n%@",
                    CLL(@"DOD0 数据已刷新，但 QMax 或满充判据仍然过期，限制仍会被中和；请按上面的校准流程完成一次满充校准。")];
             return msg;
