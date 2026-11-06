@@ -189,6 +189,15 @@ class MCLRawMeteringContractTests(unittest.TestCase):
         power_at = body.index('IOServiceMatching("IOPMPowerSource")')
         self.assertLess(apple_at, power_at)
         self.assertIn('matched = @"AppleSmartBattery";', body[:power_at])
+        # 两支必须各自写入与探测结果一致的身份（fallback 不得写成 Apple）
+        self.assertIn('matched = @"IOPMPowerSource";', body)
+        self.assertEqual(body.count("matched = @"), 2)
+        apple_guard = body.index("if (serv != IO_OBJECT_NULL) {")
+        self.assertIn('matched = @"AppleSmartBattery";', braced_block(body, apple_guard))
+        fallback_guard = body.index("if (serv != IO_OBJECT_NULL) {", power_at)
+        self.assertIn('matched = @"IOPMPowerSource";', braced_block(body, fallback_guard))
+        # 报告只允许两处赋值：unavailable 的 NSNull 与 matched 变量
+        self.assertEqual(body.count('report[@"matched_service"] ='), 2)
 
     def test_values_match_block_exact(self):
         body = self._report_body()
