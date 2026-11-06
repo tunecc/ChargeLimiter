@@ -1,4 +1,5 @@
 from pathlib import Path
+import re
 import unittest
 
 
@@ -25,95 +26,184 @@ def function_body(source: str, signature: str) -> str:
     raise AssertionError(f"unterminated function: {signature}")
 
 
+def braced_block(source: str, start: int) -> str:
+    brace = source.index("{", start)
+    depth = 0
+    for index in range(brace, len(source)):
+        if source[index] == "{":
+            depth += 1
+        elif source[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return source[brace + 1:index]
+    raise AssertionError("unterminated block")
+
+
+def strip_comments(source: str) -> str:
+    """去掉块注释与行注释：断言只看代码，不被注释里的同名 token 误导。"""
+    source = re.sub(r"/\*.*?\*/", "", source, flags=re.S)
+    source = re.sub(r"//[^\n]*", "", source)
+    return source
+
+
+def clean_body(source: str, signature: str) -> str:
+    return strip_comments(function_body(source, signature))
+
+
 class MCLRawMeteringContractTests(unittest.TestCase):
     """mcl-raw-metering：只读原始计量采样（BatteryData/BatteryFCCData 白名单字段 + 服务身份 +
-    PowerUI 偏好快照）。任何写入、进程重启或静默降级都应被这些断言拒绝。"""
+    PowerUI 偏好快照）。断言按数组字面量与字段路径锚定，避免因同名 token 出现在别处而恒真。"""
 
     @classmethod
     def setUpClass(cls):
         cls.daemon = DAEMON_MM.read_text()
         cls.adv = ADV_SETTINGS_M.read_text()
 
+    def _report_body(self):
+        return clean_body(self.daemon, "static NSDictionary* CLRawBatteryMeteringReport(void) {")
+
     def _metering_functions(self):
-        return [
-            function_body(self.daemon, "static NSDictionary* CLRawMeteringEncodeValue(id value) {"),
-            function_body(self.daemon, "static NSDictionary* CLRawMeteringField(NSString* field, id rawValue) {"),
-            function_body(self.daemon, "static NSDictionary* CLRawMeteringServiceSnapshot(io_service_t serv) {"),
-            function_body(self.daemon, "static NSDictionary* CLRawMeteringPreferenceSnapshot(NSDictionary** outRawDict) {"),
-            function_body(self.daemon, "static NSDictionary* CLRawBatteryMeteringReport(void) {"),
-        ]
+        return {
+            "iso": clean_body(self.daemon, "static NSString* CLRawMeteringISOString(NSDate* date) {"),
+            "encode": clean_body(self.daemon, "static NSDictionary* CLRawMeteringEncodeValue(id value) {"),
+            "field": clean_body(self.daemon, "static NSDictionary* CLRawMeteringField(NSString* field, id rawValue) {"),
+            "service": clean_body(self.daemon, "static NSDictionary* CLRawMeteringServiceSnapshot(io_service_t serv) {"),
+            "prefs": clean_body(self.daemon, "static NSDictionary* CLRawMeteringPreferenceSnapshot(NSDictionary** outRawDict) {"),
+            "report": self._report_body(),
+        }
+
+    def _api_branch(self):
+        marker = '[api isEqualToString:@"get_raw_battery_metering"]'
+        start = self.daemon.index(marker)
+        return strip_comments(braced_block(self.daemon, start))
 
     def test_daemon_api_registered(self):
         self.assertIn('[api isEqualToString:@"get_raw_battery_metering"]', self.daemon)
-        self.assertIn("CLRawBatteryMeteringReport()", self.daemon)
+        self.assertIn("CLRawBatteryMeteringReport()", self._api_branch())
 
     def test_master_off_whitelist_includes_read_only_api(self):
         start = self.daemon.index("allowedAPIs = [NSSet setWithArray:@[")
         block = self.daemon[start:self.daemon.index("]];", start)]
         self.assertIn('@"get_raw_battery_metering"', block)
 
-    def test_whitelist_fields_and_sources(self):
-        body = function_body(self.daemon, "static NSDictionary* CLRawBatteryMeteringReport(void) {")
-        self.assertIn('@"BatteryData"', body)
-        self.assertIn('@"BatteryFCCData"', body)
-        for field in ("DOD0", "Qmax", "ITMiscStatus", "Dod0AtQualifiedQmax", "ShutDownDOD0"):
-            self.assertIn(f'@"{field}"', body)
+    def test_whitelist_fields_and_sources_anchored_on_literals(self):
+        body = self._report_body()
+        self.assertIn(
+            'NSArray* sourceNames = @[@"BatteryData", @"BatteryFCCData"];', body)
+        self.assertIn(
+            'NSArray* fieldNames = @[@"DOD0", @"Qmax", @"ITMiscStatus", @"Dod0AtQualifiedQmax", @"ShutDownDOD0"];',
+            body)
+        # 身份类字段不得进入白名单
+        self.assertNotIn('@"Serial"', body)
 
     def test_missing_and_type_mismatch_semantics(self):
-        body = function_body(self.daemon, "static NSDictionary* CLRawMeteringField(NSString* field, id rawValue) {")
-        self.assertIn('@"missing"', body)
-        self.assertIn('@"type_mismatch"', body)
-        self.assertIn('@"expected_type"', body)
-        self.assertIn('@"array"', body)
+        body = clean_body(self.daemon, "static NSDictionary* CLRawMeteringField(NSString* field, id rawValue) {")
+        self.assertIn('@{ @"status": @"missing" }', body)
+        self.assertIn('out[@"status"] = @"type_mismatch";', body)
+        self.assertIn('out[@"expected_type"] = @"array";', body)
 
     def test_service_identity_recorded(self):
-        body = function_body(self.daemon, "static NSDictionary* CLRawMeteringServiceSnapshot(io_service_t serv) {")
+        body = self._metering_functions()["service"]
         self.assertIn("IOObjectGetClass", body)
         self.assertIn("IORegistryEntryGetName", body)
         self.assertIn("IORegistryEntryGetRegistryEntryID", body)
+        for key in ("class", "name", "entry_id"):
+            self.assertIn(f'info[@"{key}"]', body)
+
+    def test_error_statuses_explicit(self):
+        body = self._report_body()
+        self.assertIn('report[@"status"] = @"service_unavailable";', body)
+        self.assertIn('report[@"status"] = @"read_failed";', body)
+        self.assertIn('report[@"read_rc"] = @(kr);', body)
+        self.assertIn('report[@"matched_service"]', body)
 
     def test_raw_and_preferences_are_separated(self):
-        body = function_body(self.daemon, "static NSDictionary* CLRawBatteryMeteringReport(void) {")
+        body = self._report_body()
         self.assertIn('report[@"raw_sources"]', body)
         self.assertIn('report[@"preferences"]', body)
         self.assertIn('report[@"comparison"]', body)
-        self.assertIn('@"values_match"', body)
-        prefs = function_body(self.daemon, "static NSDictionary* CLRawMeteringPreferenceSnapshot(NSDictionary** outRawDict) {")
+        self.assertIn('comparison[@"values_match"]', body)
+        prefs = self._metering_functions()["prefs"]
         self.assertIn('@"preferences_disk"', prefs)
         self.assertIn('@"derived_not_raw"', prefs)
-        self.assertIn('@"dod0_age_days"', prefs)
+        self.assertIn('@"lastDOD0Update"', prefs)
+
+    def test_read_order_and_time_boundaries(self):
+        body = self._report_body()
+        self.assertIn('report[@"read_order"] = @[@"service", @"raw_properties", @"preferences", @"comparison"];', body)
+        self.assertIn('report[@"started_at"]', body)
+        self.assertIn('report[@"started_at_iso"]', body)
+        self.assertIn('report[@"finished_at"]', body)
+        self.assertIn('report[@"finished_at_iso"]', body)
+        self.assertIn('report[@"duration_ms"]', body)
+
+    def test_type_guard_before_subscripting_sources(self):
+        body = self._report_body()
+        self.assertIn(
+            'batteryData = [properties[@"BatteryData"] isKindOfClass:[NSDictionary class]]', body)
+        self.assertIn(
+            'batteryFCCData = [properties[@"BatteryFCCData"] isKindOfClass:[NSDictionary class]]', body)
+        self.assertNotIn('properties[@"BatteryData"][@"DOD0"]', body)
+        self.assertNotIn('properties[@"BatteryFCCData"][@"DOD0"]', body)
+
+    def test_values_match_compares_whole_array(self):
+        body = self._report_body()
+        self.assertIn("isEqualToArray", body)
+        self.assertNotIn("rawDod0[0]", body)
+
+    def test_bool_detected_by_cftype(self):
+        body = self._metering_functions()["encode"]
+        self.assertIn("CFBooleanGetTypeID", body)
+        self.assertNotIn("@encode(BOOL)", body)
 
     def test_read_only_no_system_writes(self):
         forbidden = [
-            "IORegistryEntrySetCFProperties",
+            "IORegistryEntrySetCFProperty",  # 同时覆盖单数与复数
             "CFPreferencesSet",
             "setObject:forKey",
             "writeToFile",
             "spawn(",
             "killall",
             "PowerUIAgent",
-            "dictionaryWithContentsOfFile:path] write",
+            "NSUserDefaults",
+            "exit(",
         ]
-        for body in self._metering_functions():
+        bodies = dict(self._metering_functions())
+        bodies["api_branch"] = self._api_branch()
+        for name, body in bodies.items():
             for token in forbidden:
-                self.assertNotIn(token, body, f"raw metering must stay read-only: {token}")
+                self.assertNotIn(token, body, f"raw metering[{name}] must stay read-only: {token}")
 
     def test_no_silent_truncation(self):
-        for body in self._metering_functions():
+        for body in self._metering_functions().values():
             self.assertNotIn("substringToIndex", body)
             self.assertNotIn("prefix(", body)
 
-    def test_api_client_exposes_capture(self):
+    def test_api_client_exposes_capture_and_mock(self):
         self.assertIn("getRawBatteryMeteringWithCompletion", API_CLIENT_H.read_text())
         impl = API_CLIENT_M.read_text()
         self.assertIn('@"api": @"get_raw_battery_metering"', impl)
+        mock = clean_body(impl, "- (NSDictionary *)mockResponseForAPI:(NSString *)api params:(NSDictionary *)params {")
+        self.assertIn('@"get_raw_battery_metering"', mock)
+        self.assertIn("comet.raw-metering.v1", mock)
 
-    def test_ui_entry_and_copy(self):
-        body = function_body(self.adv, "- (void)setupContent {")
+    def test_ui_entry_copy_and_previous_capture(self):
+        body = clean_body(self.adv, "- (void)setupContent {")
         self.assertIn('CLL(@"采集原始计量数据")', body)
         self.assertIn("CLAdvMCLRawMeteringRowTag", body)
         self.assertIn("captureRawMeteringTapped:", body)
-        copy_body = function_body(self.adv, "- (void)copyMCLDiagnosticsTapped:(UITapGestureRecognizer *)tap {")
+
+        run_body = clean_body(self.adv, "- (void)runRawMeteringCapture {")
+        self.assertIn('annotated[@"previous_capture"]', run_body)
+        self.assertIn('@"raw_dod0_changed"', run_body)
+        self.assertIn("setRawMeteringRowEnabled:NO", run_body)
+        self.assertIn("copyRawMeteringJSON", run_body)
+
+        disable_body = clean_body(self.adv, "- (void)setRawMeteringRowEnabled:(BOOL)enabled {")
+        self.assertIn("row.userInteractionEnabled = enabled", disable_body)
+        self.assertIn("row.alpha = enabled ? 1.0 : 0.5", disable_body)
+
+        copy_body = clean_body(self.adv, "- (void)copyMCLDiagnosticsTapped:(UITapGestureRecognizer *)tap {")
         self.assertIn('payload[@"last_raw_metering"]', copy_body)
 
     def test_bilingual_keys_present(self):

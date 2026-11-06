@@ -1111,8 +1111,8 @@ static NSDictionary* CLRawMeteringEncodeValue(id value) {
         return @{ @"type": @"null" };
     }
     if ([value isKindOfClass:[NSNumber class]]) {
-        const char* objcType = [(NSNumber*)value objCType];
-        BOOL isBool = (objcType != nullptr && strcmp(objcType, @encode(BOOL)) == 0);
+        // CFBoolean 的 objCType 是 'c' 而非 @encode(BOOL)='B'，必须按 CFTypeID 判定。
+        BOOL isBool = (CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID());
         return @{ @"type": isBool ? @"bool" : @"number", @"value": value };
     }
     if ([value isKindOfClass:[NSString class]]) {
@@ -1267,6 +1267,8 @@ static NSDictionary* CLRawBatteryMeteringReport(void) {
     }
     NSDictionary* properties = (__bridge_transfer NSDictionary*)props;
     report[@"status"] = @"ok";
+    // B4：顺序读取，记录实际读取顺序；不宣称原子快照。
+    report[@"read_order"] = @[@"service", @"raw_properties", @"preferences", @"comparison"];
 
     NSArray* sourceNames = @[@"BatteryData", @"BatteryFCCData"];
     NSArray* fieldNames = @[@"DOD0", @"Qmax", @"ITMiscStatus", @"Dod0AtQualifiedQmax", @"ShutDownDOD0"];
@@ -1296,10 +1298,16 @@ static NSDictionary* CLRawBatteryMeteringReport(void) {
     report[@"preferences"] = preferences;
 
     // 原始 DOD0 与偏好 lastDOD0 并列；不一致时明确标注，不自动下结论。
-    id rawDod0 = properties[@"BatteryData"][@"DOD0"];
+    // 子字典存在但不是 NSDictionary 时，直接下标会抛 NSInvalidArgumentException
+    // （HTTP 500），因此先做类型守卫，再取字段。
+    NSDictionary* batteryData = [properties[@"BatteryData"] isKindOfClass:[NSDictionary class]]
+        ? (NSDictionary*)properties[@"BatteryData"] : nil;
+    NSDictionary* batteryFCCData = [properties[@"BatteryFCCData"] isKindOfClass:[NSDictionary class]]
+        ? (NSDictionary*)properties[@"BatteryFCCData"] : nil;
+    id rawDod0 = batteryData[@"DOD0"];
     NSString* rawDod0Source = @"BatteryData";
     if (![rawDod0 isKindOfClass:[NSArray class]]) {
-        rawDod0 = properties[@"BatteryFCCData"][@"DOD0"];
+        rawDod0 = batteryFCCData[@"DOD0"];
         rawDod0Source = @"BatteryFCCData";
     }
     if (![rawDod0 isKindOfClass:[NSArray class]]) {
@@ -1312,7 +1320,8 @@ static NSDictionary* CLRawBatteryMeteringReport(void) {
     comparison[@"raw_dod0"] = rawDod0 ?: [NSNull null];
     comparison[@"pref_lastDOD0"] = prefDod0 ?: [NSNull null];
     if (rawDod0 != nil && [prefDod0 isKindOfClass:[NSArray class]] && [prefDod0 count] > 0) {
-        comparison[@"values_match"] = @([rawDod0[0] isEqual:prefDod0[0]]);
+        // 多电芯设备的 DOD0 是数组：必须整组比较，只比首元素会漏报分歧。
+        comparison[@"values_match"] = @([(NSArray*)rawDod0 isEqualToArray:(NSArray*)prefDod0]);
     } else {
         comparison[@"values_match"] = [NSNull null];
     }
