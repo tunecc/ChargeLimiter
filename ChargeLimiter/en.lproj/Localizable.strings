@@ -590,3 +590,5 @@ Off: stop all control and restore the system state.";
 "原始计量采样 JSON 已复制到剪贴板。" = "Raw metering snapshot JSON copied to the clipboard.";
 "只读自证：偏好与进程均未变化" = "Read-only proof: preference and process unchanged";
 "只读自证：检测到变化，请检查" = "Read-only proof: change detected, please check";
+"本次原始 DOD0 不可用，未进行变化比较。" = "Raw DOD0 is unavailable in this capture; no comparison was made.";
+"只读自证：采样不可用（部分快照失败）" = "Read-only proof unavailable (partial snapshot failed)";

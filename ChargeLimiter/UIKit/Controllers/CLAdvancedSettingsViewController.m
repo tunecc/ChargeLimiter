@@ -2051,14 +2051,24 @@ static const NSInteger CLAdvAccChargeLPMTag = 405;
             // 与上一次采样对照：只在本次会话内保留，用于观察原始 DOD0 是否变化。
             NSMutableDictionary *annotated = [result mutableCopy];
             id currentDOD0 = result[@"comparison"][@"raw_dod0"];
+            BOOL currentAvailable = (currentDOD0 != nil && currentDOD0 != (id)[NSNull null]);
             if (self.lastRawMeteringDOD0 != nil) {
-                BOOL changed = ![self.lastRawMeteringDOD0 isEqual:currentDOD0];
-                annotated[@"previous_capture"] = @{
-                    @"raw_dod0": self.lastRawMeteringDOD0,
-                    @"raw_dod0_changed": @(changed),
-                };
+                if (currentAvailable) {
+                    BOOL changed = ![self.lastRawMeteringDOD0 isEqual:currentDOD0];
+                    annotated[@"previous_capture"] = @{
+                        @"raw_dod0": self.lastRawMeteringDOD0,
+                        @"raw_dod0_changed": @(changed),
+                    };
+                } else {
+                    // 本次原始值不可用：拿旧值比较会误报「已变化」，这里只记录不可比。
+                    annotated[@"previous_capture"] = @{
+                        @"raw_dod0": self.lastRawMeteringDOD0,
+                        @"raw_dod0_changed": [NSNull null],
+                        @"reason": @"current_unavailable",
+                    };
+                }
             }
-            if (currentDOD0 != nil && currentDOD0 != (id)[NSNull null]) {
+            if (currentAvailable) {
                 self.lastRawMeteringDOD0 = currentDOD0;
             }
             self.lastRawMeteringResult = annotated;
@@ -2116,10 +2126,13 @@ static const NSInteger CLAdvAccChargeLPMTag = 405;
         [message appendFormat:@"%@\n", [NSString stringWithFormat:CLL(@"偏好时间戳空转：%.1f 天"), [derived[@"dod0_age_days"] doubleValue]]];
     }
     NSDictionary *previous = [result[@"previous_capture"] isKindOfClass:[NSDictionary class]] ? result[@"previous_capture"] : nil;
-    if (previous[@"raw_dod0_changed"] != nil) {
-        [message appendFormat:@"%@\n", [previous[@"raw_dod0_changed"] boolValue]
+    id changedFlag = previous[@"raw_dod0_changed"];
+    if ([changedFlag isKindOfClass:[NSNumber class]]) {
+        [message appendFormat:@"%@\n", [changedFlag boolValue]
             ? CLL(@"与上次相比：原始 DOD0 已变化")
             : CLL(@"与上次相比：原始 DOD0 未变化")];
+    } else if (previous != nil) {
+        [message appendFormat:@"%@\n", CLL(@"本次原始 DOD0 不可用，未进行变化比较。")];
     }
     if (comparison[@"values_match"] != nil && comparison[@"values_match"] != (id)[NSNull null]) {
         [message appendFormat:@"%@\n", [comparison[@"values_match"] boolValue]
@@ -2127,12 +2140,16 @@ static const NSInteger CLAdvAccChargeLPMTag = 405;
             : CLL(@"原始值与偏好不一致：偏好尚未接住新值。")];
     }
     NSDictionary *proof = [result[@"readonly_proof"] isKindOfClass:[NSDictionary class]] ? result[@"readonly_proof"] : nil;
-    if (proof[@"preferences"][@"unchanged"] != nil && proof[@"powerui_agent"][@"unchanged"] != nil) {
-        BOOL prefSame = [proof[@"preferences"][@"unchanged"] boolValue];
-        BOOL processSame = [proof[@"powerui_agent"][@"unchanged"] boolValue];
+    id prefFlag = proof[@"preferences"][@"unchanged"];
+    id procFlag = proof[@"powerui_agent"][@"unchanged"];
+    if ([prefFlag isKindOfClass:[NSNumber class]] && [procFlag isKindOfClass:[NSNumber class]]) {
+        BOOL prefSame = [prefFlag boolValue];
+        BOOL processSame = [procFlag boolValue];
         [message appendFormat:@"%@\n", (prefSame && processSame)
             ? CLL(@"只读自证：偏好与进程均未变化")
             : CLL(@"只读自证：检测到变化，请检查")];
+    } else if (proof != nil) {
+        [message appendFormat:@"%@\n", CLL(@"只读自证：采样不可用（部分快照失败）")];
     }
     [message appendString:CLL(@"完整字段请复制 JSON 查看。")];
     return message;

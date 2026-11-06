@@ -149,16 +149,47 @@ class MCLRawMeteringContractTests(unittest.TestCase):
 
     def test_readonly_proof_before_after_and_computed(self):
         body = self._report_body()
-        self.assertIn("CLRawMeteringFileStat(CLRawMeteringPrefPath())", body)
-        self.assertIn('CLRawMeteringProcessSnapshot("PowerUIAgent")', body)
-        self.assertIn('report[@"readonly_proof"]', body)
-        # unchanged 必须是真实比较，不能是常量
-        self.assertIn("BOOL mtimeSame = (beforeMtime == nil && afterMtime == nil) || [beforeMtime isEqual:afterMtime];", body)
-        self.assertIn("BOOL sizeSame = (beforeSize == nil && afterSize == nil) || [beforeSize isEqual:afterSize];", body)
-        self.assertIn("BOOL prefUnchanged = mtimeSame && sizeSame", body)
-        self.assertIn('"unchanged": @(prefUnchanged)', body)
-        self.assertIn('"unchanged": @(powerUIUnchanged)', body)
+        # 前后各一次独立读取，不得复用 before 快照
+        self.assertIn("NSDictionary* prefStatBefore = CLRawMeteringFileStat(CLRawMeteringPrefPath());", body)
+        self.assertIn("NSDictionary* prefStatAfter = CLRawMeteringFileStat(CLRawMeteringPrefPath());", body)
+        self.assertIn('NSDictionary* powerUIBefore = CLRawMeteringProcessSnapshot("PowerUIAgent");', body)
+        self.assertIn('NSDictionary* powerUIAfter = CLRawMeteringProcessSnapshot("PowerUIAgent");', body)
+        self.assertNotIn("prefStatAfter = prefStatBefore", body)
+        self.assertNotIn("powerUIAfter = powerUIBefore", body)
+        # 只有前后都成功观测才给 unchanged；失败必须是 null + unavailable
+        self.assertIn('BOOL prefObserved = [prefStatBefore[@"status"] isEqualToString:@"ok"]', body)
+        self.assertIn('&& [prefStatAfter[@"status"] isEqualToString:@"ok"];', body)
+        self.assertIn('BOOL procObserved = [powerUIBefore[@"status"] isEqualToString:@"ok"]', body)
+        self.assertIn('&& [powerUIAfter[@"status"] isEqualToString:@"ok"];', body)
+        self.assertIn("id prefUnchanged = [NSNull null];", body)
+        self.assertIn("if (prefObserved) {", body)
+        self.assertIn("id procUnchanged = [NSNull null];", body)
+        self.assertIn("if (procObserved) {", body)
+        self.assertIn('[prefStatBefore[@"mtime_epoch"] isEqual:prefStatAfter[@"mtime_epoch"]]', body)
+        self.assertIn('[prefStatBefore[@"size"] isEqual:prefStatAfter[@"size"]]', body)
+        self.assertIn("@([powerUIBefore isEqual:powerUIAfter])", body)
+        self.assertIn('@"unchanged": prefUnchanged', body)
+        self.assertIn('@"unchanged": procUnchanged', body)
+        self.assertIn('@"verification": prefObserved ? @"confirmed" : @"unavailable"', body)
+        self.assertIn('@"verification": procObserved ? @"confirmed" : @"unavailable"', body)
         self.assertIn('@"note": @"same_capture_before_after"', body)
+
+    def test_matched_service_uses_detected_value(self):
+        body = self._report_body()
+        self.assertIn('report[@"matched_service"] = matched;', body)
+        self.assertNotIn('report[@"matched_service"] = @"AppleSmartBattery";', body)
+
+    def test_values_match_block_exact(self):
+        body = self._report_body()
+        block = (
+            'if (rawDod0 != nil && [prefDod0 isKindOfClass:[NSArray class]] && [prefDod0 count] > 0) { '
+            'comparison[@"values_match"] = @([(NSArray*)rawDod0 isEqualToArray:(NSArray*)prefDod0]); '
+            '} else { comparison[@"values_match"] = [NSNull null]; }'
+        )
+        normalize = lambda text: re.sub(r"\s+", " ", text).strip()
+        self.assertIn(normalize(block), normalize(body))
+        for constant in ("@YES", "@NO", "@(1)", "@(0)"):
+            self.assertNotIn(f'comparison[@"values_match"] = {constant};', body)
 
     def test_readonly_snapshots_use_read_only_apis(self):
         funcs = self._metering_functions()
@@ -260,6 +291,10 @@ class MCLRawMeteringContractTests(unittest.TestCase):
         run_body = clean_body(self.adv, "- (void)runRawMeteringCapture {")
         self.assertIn('annotated[@"previous_capture"]', run_body)
         self.assertIn('@"raw_dod0_changed"', run_body)
+        self.assertIn("BOOL currentAvailable = (currentDOD0 != nil && currentDOD0 != (id)[NSNull null]);", run_body)
+        self.assertIn('@"raw_dod0_changed": [NSNull null]', run_body)
+        self.assertIn('@"reason": @"current_unavailable"', run_body)
+        self.assertIn("if (currentAvailable) {", run_body)
         self.assertIn("setRawMeteringRowEnabled:NO", run_body)
         self.assertIn("copyRawMeteringJSON", run_body)
 
@@ -272,9 +307,16 @@ class MCLRawMeteringContractTests(unittest.TestCase):
 
         summary = clean_body(self.adv, "- (NSString *)rawMeteringSummaryMessage:(NSDictionary *)result {")
         self.assertIn('result[@"readonly_proof"]', summary)
-        self.assertIn('proof[@"preferences"][@"unchanged"]', summary)
-        self.assertIn('proof[@"powerui_agent"][@"unchanged"]', summary)
+        self.assertIn('id prefFlag = proof[@"preferences"][@"unchanged"];', summary)
+        self.assertIn('id procFlag = proof[@"powerui_agent"][@"unchanged"];', summary)
+        self.assertIn("[prefFlag isKindOfClass:[NSNumber class]]", summary)
+        self.assertIn("[procFlag isKindOfClass:[NSNumber class]]", summary)
+        self.assertIn("(prefSame && processSame)", summary)
         self.assertIn("只读自证：偏好与进程均未变化", summary)
+        self.assertIn("只读自证：采样不可用（部分快照失败）", summary)
+        self.assertIn('id changedFlag = previous[@"raw_dod0_changed"];', summary)
+        self.assertIn("[changedFlag isKindOfClass:[NSNumber class]]", summary)
+        self.assertIn("本次原始 DOD0 不可用，未进行变化比较。", summary)
 
     def test_bilingual_keys_present(self):
         keys = [
@@ -286,6 +328,8 @@ class MCLRawMeteringContractTests(unittest.TestCase):
             '"原始值与偏好不一致：偏好尚未接住新值。"',
             '"复制 JSON"',
             '"只读自证：偏好与进程均未变化"',
+            '"只读自证：采样不可用（部分快照失败）"',
+            '"本次原始 DOD0 不可用，未进行变化比较。"',
         ]
         for path in (STRINGS_EN, STRINGS_ZH):
             text = path.read_text()

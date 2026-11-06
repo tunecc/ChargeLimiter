@@ -1386,20 +1386,28 @@ static NSDictionary* CLRawBatteryMeteringReport(void) {
     // A2 只读自证（采样后）：与采样前的快照比较，响应自带「是否发生变化」。
     NSDictionary* prefStatAfter = CLRawMeteringFileStat(CLRawMeteringPrefPath());
     NSDictionary* powerUIAfter = CLRawMeteringProcessSnapshot("PowerUIAgent");
-    id beforeMtime = prefStatBefore[@"mtime_epoch"];
-    id afterMtime = prefStatAfter[@"mtime_epoch"];
-    BOOL mtimeSame = (beforeMtime == nil && afterMtime == nil) || [beforeMtime isEqual:afterMtime];
-    id beforeSize = prefStatBefore[@"size"];
-    id afterSize = prefStatAfter[@"size"];
-    BOOL sizeSame = (beforeSize == nil && afterSize == nil) || [beforeSize isEqual:afterSize];
-    BOOL prefUnchanged = mtimeSame && sizeSame
-        && [prefStatBefore[@"status"] isEqual:prefStatAfter[@"status"]];
-    BOOL powerUIUnchanged = [powerUIBefore isEqual:powerUIAfter];
+    // 只有前后两次都成功观测时才给出 unchanged；任一失败都返回 null，
+    // 由 verification=unavailable 明确标注，避免把「读不到」伪装成「未变化」。
+    BOOL prefObserved = [prefStatBefore[@"status"] isEqualToString:@"ok"]
+        && [prefStatAfter[@"status"] isEqualToString:@"ok"];
+    BOOL procObserved = [powerUIBefore[@"status"] isEqualToString:@"ok"]
+        && [powerUIAfter[@"status"] isEqualToString:@"ok"];
+    id prefUnchanged = [NSNull null];
+    if (prefObserved) {
+        prefUnchanged = @([prefStatBefore[@"mtime_epoch"] isEqual:prefStatAfter[@"mtime_epoch"]]
+                          && [prefStatBefore[@"size"] isEqual:prefStatAfter[@"size"]]);
+    }
+    id procUnchanged = [NSNull null];
+    if (procObserved) {
+        procUnchanged = @([powerUIBefore isEqual:powerUIAfter]);
+    }
     report[@"readonly_proof"] = @{
         @"preferences": @{ @"before": prefStatBefore, @"after": prefStatAfter,
-                           @"unchanged": @(prefUnchanged) },
+                           @"unchanged": prefUnchanged,
+                           @"verification": prefObserved ? @"confirmed" : @"unavailable" },
         @"powerui_agent": @{ @"before": powerUIBefore, @"after": powerUIAfter,
-                             @"unchanged": @(powerUIUnchanged) },
+                             @"unchanged": procUnchanged,
+                             @"verification": procObserved ? @"confirmed" : @"unavailable" },
         @"note": @"same_capture_before_after",
     };
 
