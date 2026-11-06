@@ -1089,6 +1089,242 @@ static int getBatInfo(NSDictionary* __strong* pinfo, BOOL slim=YES) {
     return 0;
 }
 
+/* ---------------- 只读原始计量采样（mcl-raw-metering） ----------------
+ * 读取 IOPMPS 完整属性里的 BatteryData / BatteryFCCData 白名单字段、服务身份，
+ * 并附带 PowerUI 偏好快照，用于判断 DOD0 是否真的在变化。
+ * 硬约束：只做 IORegistry 只读查询与 plist 只读读取；不写属性、不写偏好、
+ * 不 spawn、不重启进程、不删除文件。
+ */
+
+static NSString* CLRawMeteringISOString(NSDate* date) {
+    static NSISO8601DateFormatter* formatter = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        formatter = [[NSISO8601DateFormatter alloc] init];
+    });
+    return [formatter stringFromDate:date] ?: @"";
+}
+
+// 保留原始类型：number / bool / string / array / data / dictionary / other。
+static NSDictionary* CLRawMeteringEncodeValue(id value) {
+    if (value == nil || value == (id)[NSNull null]) {
+        return @{ @"type": @"null" };
+    }
+    if ([value isKindOfClass:[NSNumber class]]) {
+        const char* objcType = [(NSNumber*)value objCType];
+        BOOL isBool = (objcType != nullptr && strcmp(objcType, @encode(BOOL)) == 0);
+        return @{ @"type": isBool ? @"bool" : @"number", @"value": value };
+    }
+    if ([value isKindOfClass:[NSString class]]) {
+        return @{ @"type": @"string", @"value": value };
+    }
+    if ([value isKindOfClass:[NSArray class]]) {
+        NSArray* array = (NSArray*)value;
+        NSMutableArray* items = [NSMutableArray arrayWithCapacity:array.count];
+        for (id item in array) {
+            [items addObject:CLRawMeteringEncodeValue(item)];
+        }
+        return @{ @"type": @"array", @"count": @(array.count), @"values": items };
+    }
+    if ([value isKindOfClass:[NSData class]]) {
+        return @{ @"type": @"data", @"length": @([(NSData*)value length]) };
+    }
+    if ([value isKindOfClass:[NSDictionary class]]) {
+        NSDictionary* dictionary = (NSDictionary*)value;
+        NSMutableDictionary* values = [NSMutableDictionary dictionary];
+        for (id key in dictionary) {
+            values[[key description]] = CLRawMeteringEncodeValue(dictionary[key]);
+        }
+        return @{ @"type": @"dictionary", @"keys": @(values.count), @"values": values };
+    }
+    return @{ @"type": @"other", @"class": NSStringFromClass([value class]) ?: @"unknown" };
+}
+
+// DOD0 / Qmax 在固件里要求是数组；其余字段只要求类型可识别。
+static NSDictionary* CLRawMeteringField(NSString* field, id rawValue) {
+    if (rawValue == nil) {
+        return @{ @"status": @"missing" };
+    }
+    NSMutableDictionary* out = [CLRawMeteringEncodeValue(rawValue) mutableCopy];
+    BOOL expectsArray = [field isEqualToString:@"DOD0"] || [field isEqualToString:@"Qmax"];
+    if (expectsArray && ![rawValue isKindOfClass:[NSArray class]]) {
+        out[@"status"] = @"type_mismatch";
+        out[@"expected_type"] = @"array";
+        return out;
+    }
+    out[@"status"] = @"ok";
+    return out;
+}
+
+// iPhoneOS SDK 未声明该符号，但 IOKit 运行时导出；只用于记录服务身份（只读）。
+extern "C" kern_return_t IORegistryEntryGetRegistryEntryID(io_registry_entry_t entry, uint64_t* entryID);
+
+static NSDictionary* CLRawMeteringServiceSnapshot(io_service_t serv) {
+    NSMutableDictionary* info = [NSMutableDictionary dictionary];
+    io_name_t className;
+    className[0] = '\0';
+    if (IOObjectGetClass(serv, className) == KERN_SUCCESS) {
+        info[@"class"] = [NSString stringWithUTF8String:className] ?: [NSNull null];
+    } else {
+        info[@"class"] = [NSNull null];
+    }
+    io_name_t name;
+    name[0] = '\0';
+    if (IORegistryEntryGetName(serv, name) == KERN_SUCCESS) {
+        info[@"name"] = [NSString stringWithUTF8String:name] ?: [NSNull null];
+    } else {
+        info[@"name"] = [NSNull null];
+    }
+    uint64_t entryID = 0;
+    if (IORegistryEntryGetRegistryEntryID(serv, &entryID) == KERN_SUCCESS) {
+        info[@"entry_id"] = @(entryID);
+    } else {
+        info[@"entry_id"] = [NSNull null];
+    }
+    return info;
+}
+
+static NSDictionary* CLRawMeteringPreferenceSnapshot(NSDictionary** outRawDict) {
+    NSString* path = @"/var/mobile/Library/Preferences/com.apple.smartcharging.topoffprotection.plist";
+    NSMutableDictionary* out = [NSMutableDictionary dictionary];
+    out[@"source"] = @"preferences_disk";
+    out[@"path"] = path;
+    NSDictionary* dict = [NSDictionary dictionaryWithContentsOfFile:path];
+    if (![dict isKindOfClass:[NSDictionary class]]) {
+        out[@"status"] = @"unreadable";
+        if (outRawDict != nullptr) {
+            *outRawDict = nil;
+        }
+        return out;
+    }
+    if (outRawDict != nullptr) {
+        *outRawDict = dict;
+    }
+    out[@"status"] = @"ok";
+    NSArray* keys = @[@"lastDOD0", @"lastDOD0Update", @"lastQMax", @"lastQMaxUpdate",
+                      @"lastFullChargeDate", @"lastQualQMaxDate", @"lastQualQmaxDODValue"];
+    NSMutableDictionary* values = [NSMutableDictionary dictionary];
+    for (NSString* key in keys) {
+        id rawValue = dict[key];
+        values[key] = rawValue == nil ? @{ @"status": @"missing" } : CLRawMeteringEncodeValue(rawValue);
+    }
+    out[@"values"] = values;
+    NSNumber* dod0Update = [dict[@"lastDOD0Update"] isKindOfClass:[NSNumber class]] ? dict[@"lastDOD0Update"] : nil;
+    if (dod0Update != nil) {
+        double age = [NSDate date].timeIntervalSinceReferenceDate - dod0Update.doubleValue;
+        out[@"derived"] = @{
+            @"dod0_age_days": @(age / 86400.0),
+            @"derived_from": @"lastDOD0Update",
+            @"note": @"derived_not_raw",
+        };
+    }
+    return out;
+}
+
+static NSDictionary* CLRawBatteryMeteringReport(void) {
+    NSDate* started = [NSDate date];
+    NSMutableDictionary* report = [NSMutableDictionary dictionary];
+    report[@"schema"] = @"comet.raw-metering.v1";
+    report[@"read_only"] = @YES;
+    report[@"started_at"] = @(started.timeIntervalSince1970);
+    report[@"started_at_iso"] = CLRawMeteringISOString(started);
+
+    io_service_t serv = IO_OBJECT_NULL;
+    NSString* matched = nil;
+    serv = IOServiceGetMatchingService(kIOMasterPortDefault, IOServiceMatching("AppleSmartBattery"));
+    if (serv != IO_OBJECT_NULL) {
+        matched = @"AppleSmartBattery";
+    }
+    if (serv == IO_OBJECT_NULL) {
+        serv = IOServiceGetMatchingService(kIOMasterPortDefault, IOServiceMatching("IOPMPowerSource"));
+        if (serv != IO_OBJECT_NULL) {
+            matched = @"IOPMPowerSource";
+        }
+    }
+    if (serv == IO_OBJECT_NULL) {
+        NSDate* finished = [NSDate date];
+        report[@"status"] = @"service_unavailable";
+        report[@"matched_service"] = [NSNull null];
+        report[@"service"] = @{ @"class": [NSNull null], @"name": [NSNull null], @"entry_id": [NSNull null] };
+        report[@"finished_at"] = @(finished.timeIntervalSince1970);
+        report[@"finished_at_iso"] = CLRawMeteringISOString(finished);
+        return report;
+    }
+
+    report[@"matched_service"] = matched;
+    report[@"service"] = CLRawMeteringServiceSnapshot(serv);
+
+    CFMutableDictionaryRef props = nil;
+    kern_return_t kr = IORegistryEntryCreateCFProperties(serv, &props, kCFAllocatorDefault, 0);
+    IOObjectRelease(serv);
+    if (kr != KERN_SUCCESS || props == nil) {
+        NSDate* finished = [NSDate date];
+        report[@"status"] = @"read_failed";
+        report[@"read_rc"] = @(kr);
+        report[@"finished_at"] = @(finished.timeIntervalSince1970);
+        report[@"finished_at_iso"] = CLRawMeteringISOString(finished);
+        return report;
+    }
+    NSDictionary* properties = (__bridge_transfer NSDictionary*)props;
+    report[@"status"] = @"ok";
+
+    NSArray* sourceNames = @[@"BatteryData", @"BatteryFCCData"];
+    NSArray* fieldNames = @[@"DOD0", @"Qmax", @"ITMiscStatus", @"Dod0AtQualifiedQmax", @"ShutDownDOD0"];
+    NSMutableDictionary* sources = [NSMutableDictionary dictionary];
+    for (NSString* sourceName in sourceNames) {
+        NSMutableDictionary* sourceOut = [NSMutableDictionary dictionary];
+        id rawSource = properties[sourceName];
+        if (rawSource == nil) {
+            sourceOut[@"status"] = @"missing";
+        } else if (![rawSource isKindOfClass:[NSDictionary class]]) {
+            sourceOut[@"status"] = @"type_mismatch";
+            sourceOut[@"actual_type"] = NSStringFromClass([rawSource class]) ?: @"unknown";
+        } else {
+            sourceOut[@"status"] = @"ok";
+            NSMutableDictionary* fields = [NSMutableDictionary dictionary];
+            for (NSString* field in fieldNames) {
+                fields[field] = CLRawMeteringField(field, ((NSDictionary*)rawSource)[field]);
+            }
+            sourceOut[@"fields"] = fields;
+        }
+        sources[sourceName] = sourceOut;
+    }
+    report[@"raw_sources"] = sources;
+
+    NSDictionary* prefRaw = nil;
+    NSDictionary* preferences = CLRawMeteringPreferenceSnapshot(&prefRaw);
+    report[@"preferences"] = preferences;
+
+    // 原始 DOD0 与偏好 lastDOD0 并列；不一致时明确标注，不自动下结论。
+    id rawDod0 = properties[@"BatteryData"][@"DOD0"];
+    NSString* rawDod0Source = @"BatteryData";
+    if (![rawDod0 isKindOfClass:[NSArray class]]) {
+        rawDod0 = properties[@"BatteryFCCData"][@"DOD0"];
+        rawDod0Source = @"BatteryFCCData";
+    }
+    if (![rawDod0 isKindOfClass:[NSArray class]]) {
+        rawDod0 = nil;
+        rawDod0Source = @"unavailable";
+    }
+    id prefDod0 = prefRaw[@"lastDOD0"];
+    NSMutableDictionary* comparison = [NSMutableDictionary dictionary];
+    comparison[@"raw_dod0_source"] = rawDod0Source;
+    comparison[@"raw_dod0"] = rawDod0 ?: [NSNull null];
+    comparison[@"pref_lastDOD0"] = prefDod0 ?: [NSNull null];
+    if (rawDod0 != nil && [prefDod0 isKindOfClass:[NSArray class]] && [prefDod0 count] > 0) {
+        comparison[@"values_match"] = @([rawDod0[0] isEqual:prefDod0[0]]);
+    } else {
+        comparison[@"values_match"] = [NSNull null];
+    }
+    report[@"comparison"] = comparison;
+
+    NSDate* finished = [NSDate date];
+    report[@"finished_at"] = @(finished.timeIntervalSince1970);
+    report[@"finished_at_iso"] = CLRawMeteringISOString(finished);
+    report[@"duration_ms"] = @((NSInteger)llround([finished timeIntervalSinceDate:started] * 1000.0));
+    return report;
+}
+
 // 只读诊断:命中 service + 发布 key + 5 个关键 key 存在性 + 库加载。
 // 硬约束:绝不 SetCFProperties / exit / kill / 写文件 / 改 g_use_smart。
 static NSString* CLJBTypeString(void) {
@@ -5191,6 +5427,7 @@ static NSDictionary* CLMasterOffGateRequest(NSString* api, NSDictionary* nsreq) 
         allowedAPIs = [NSSet setWithArray:@[
             // 只读诊断
             @"get_conf", @"get_bat_info", @"get_mcl_diagnostics", @"get_statistics",
+            @"get_raw_battery_metering",
             @"get_policy_events", @"get_diag", @"reload_conf",
             // 修复/还原类（D1）
             @"restore_smart_charge", @"repair_mcl_limit", @"charge_control_probe",
@@ -5523,6 +5760,12 @@ NSDictionary* handleReq(NSDictionary* nsreq) {
         return @{
             @"status": @0,
             @"data": collectMCLDiagnostics(),
+        };
+    } else if ([api isEqualToString:@"get_raw_battery_metering"]) {
+        // 只读原始计量采样（mcl-raw-metering）：不写任何系统状态。
+        return @{
+            @"status": @0,
+            @"data": CLRawBatteryMeteringReport(),
         };
     } else if ([api isEqualToString:@"apply_now"]) {
         refreshBatteryStateAndApplyPolicy();

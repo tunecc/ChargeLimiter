@@ -645,6 +645,10 @@ static int CLStartDaemonBestEffort(void) {
     [self sendRequest:@{@"api": @"repair_mcl_limit"} completion:completion];
 }
 
+- (void)getRawBatteryMeteringWithCompletion:(nullable CLAPICallback)completion {
+    [self sendRequest:@{@"api": @"get_raw_battery_metering"} completion:completion];
+}
+
 - (void)getStatisticsWithConf:(NSDictionary *)conf completion:(CLAPICallback)completion {
     NSDictionary *params = @{
         @"api": @"get_statistics",
