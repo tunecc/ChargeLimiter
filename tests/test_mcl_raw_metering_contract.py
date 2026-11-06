@@ -167,6 +167,12 @@ class MCLRawMeteringContractTests(unittest.TestCase):
         self.assertIn("if (procObserved) {", body)
         self.assertIn('[prefStatBefore[@"mtime_epoch"] isEqual:prefStatAfter[@"mtime_epoch"]]', body)
         self.assertIn('[prefStatBefore[@"size"] isEqual:prefStatAfter[@"size"]]', body)
+        normalize = lambda text: re.sub(r"\s+", " ", text).strip()
+        self.assertIn(
+            normalize('prefUnchanged = @([prefStatBefore[@"mtime_epoch"] isEqual:prefStatAfter[@"mtime_epoch"]] '
+                      '&& [prefStatBefore[@"size"] isEqual:prefStatAfter[@"size"]]);'),
+            normalize(body))
+        self.assertNotIn('|| [prefStatBefore[@"size"]', body)
         self.assertIn("@([powerUIBefore isEqual:powerUIAfter])", body)
         self.assertIn('@"unchanged": prefUnchanged', body)
         self.assertIn('@"unchanged": procUnchanged', body)
@@ -178,6 +184,11 @@ class MCLRawMeteringContractTests(unittest.TestCase):
         body = self._report_body()
         self.assertIn('report[@"matched_service"] = matched;', body)
         self.assertNotIn('report[@"matched_service"] = @"AppleSmartBattery";', body)
+        # AppleSmartBattery 必须优先于 IOPMPowerSource 探测
+        apple_at = body.index('IOServiceMatching("AppleSmartBattery")')
+        power_at = body.index('IOServiceMatching("IOPMPowerSource")')
+        self.assertLess(apple_at, power_at)
+        self.assertIn('matched = @"AppleSmartBattery";', body[:power_at])
 
     def test_values_match_block_exact(self):
         body = self._report_body()
@@ -312,6 +323,14 @@ class MCLRawMeteringContractTests(unittest.TestCase):
         self.assertIn("[prefFlag isKindOfClass:[NSNumber class]]", summary)
         self.assertIn("[procFlag isKindOfClass:[NSNumber class]]", summary)
         self.assertIn("(prefSame && processSame)", summary)
+        self.assertIn("BOOL prefSame = [prefFlag boolValue];", summary)
+        self.assertIn("BOOL processSame = [procFlag boolValue];", summary)
+        self.assertNotIn("BOOL prefSame = YES;", summary)
+        self.assertNotIn("BOOL processSame = YES;", summary)
+        # 两个「不可用」分支必须是真实的 else if 条件，不能改成 else if (NO)
+        self.assertIn("} else if (previous != nil) {", summary)
+        self.assertIn("} else if (proof != nil) {", summary)
+        self.assertNotIn("else if (NO)", summary)
         self.assertIn("只读自证：偏好与进程均未变化", summary)
         self.assertIn("只读自证：采样不可用（部分快照失败）", summary)
         self.assertIn('id changedFlag = previous[@"raw_dod0_changed"];', summary)
