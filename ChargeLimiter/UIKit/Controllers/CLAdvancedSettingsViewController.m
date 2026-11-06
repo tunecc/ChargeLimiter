@@ -2126,6 +2126,14 @@ static const NSInteger CLAdvAccChargeLPMTag = 405;
             ? CLL(@"原始值与偏好一致。")
             : CLL(@"原始值与偏好不一致：偏好尚未接住新值。")];
     }
+    NSDictionary *proof = [result[@"readonly_proof"] isKindOfClass:[NSDictionary class]] ? result[@"readonly_proof"] : nil;
+    if (proof[@"preferences"][@"unchanged"] != nil && proof[@"powerui_agent"][@"unchanged"] != nil) {
+        BOOL prefSame = [proof[@"preferences"][@"unchanged"] boolValue];
+        BOOL processSame = [proof[@"powerui_agent"][@"unchanged"] boolValue];
+        [message appendFormat:@"%@\n", (prefSame && processSame)
+            ? CLL(@"只读自证：偏好与进程均未变化")
+            : CLL(@"只读自证：检测到变化，请检查")];
+    }
     [message appendString:CLL(@"完整字段请复制 JSON 查看。")];
     return message;
 }

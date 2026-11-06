@@ -17,6 +17,8 @@ int main(int argc, char** argv) {
 #include <pthread.h>
 #include <unistd.h>
 #include <errno.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
 #import <Foundation/Foundation.h>
 #import <UserNotifications/UserNotifications.h>
 #include <notify.h>
@@ -1096,6 +1098,56 @@ static int getBatInfo(NSDictionary* __strong* pinfo, BOOL slim=YES) {
  * 不 spawn、不重启进程、不删除文件。
  */
 
+static NSString* CLRawMeteringPrefPath(void) {
+    return @"/var/mobile/Library/Preferences/com.apple.smartcharging.topoffprotection.plist";
+}
+
+// 只读文件快照：stat 只读取元数据，不打开写入。
+static NSDictionary* CLRawMeteringFileStat(NSString* path) {
+    struct stat st;
+    if (path.length == 0 || stat(path.fileSystemRepresentation, &st) != 0) {
+        return @{ @"status": @"missing", @"path": path ?: @"" };
+    }
+    double mtime = (double)st.st_mtimespec.tv_sec + (double)st.st_mtimespec.tv_nsec / 1e9;
+    return @{
+        @"status": @"ok",
+        @"path": path,
+        @"mtime_epoch": @(mtime),
+        @"size": @((long long)st.st_size),
+    };
+}
+
+// 只读进程快照：sysctl 枚举，不发送信号、不 spawn。
+static NSDictionary* CLRawMeteringProcessSnapshot(const char* name) {
+    int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL};
+    size_t length = 0;
+    if (sysctl(mib, 3, nullptr, &length, nullptr, 0) != 0 || length == 0) {
+        return @{ @"status": @"read_failed", @"matches": @[], @"count": @0 };
+    }
+    length += sizeof(kinfo_proc) * 3;
+    kinfo_proc* list = (kinfo_proc*)malloc(length);
+    if (list == nullptr) {
+        return @{ @"status": @"alloc_failed", @"matches": @[], @"count": @0 };
+    }
+    NSMutableArray* matches = [NSMutableArray array];
+    if (sysctl(mib, 3, list, &length, nullptr, 0) == 0) {
+        for (size_t i = 0; i < length / sizeof(kinfo_proc); i++) {
+            if (strncmp(list[i].kp_proc.p_comm, name, MAXCOMLEN) != 0) {
+                continue;
+            }
+            struct timeval tv = list[i].kp_proc.p_starttime;
+            double start = (double)tv.tv_sec + (double)tv.tv_usec / 1000000.0;
+            [matches addObject:@{ @"pid": @(list[i].kp_proc.p_pid), @"start_epoch": @(start) }];
+        }
+    }
+    free(list);
+    return @{
+        @"status": matches.count > 0 ? @"ok" : @"missing",
+        @"matches": matches,
+        @"count": @(matches.count),
+    };
+}
+
 static NSString* CLRawMeteringISOString(NSDate* date) {
     static NSISO8601DateFormatter* formatter = nil;
     static dispatch_once_t onceToken;
@@ -1185,7 +1237,7 @@ static NSDictionary* CLRawMeteringServiceSnapshot(io_service_t serv) {
 }
 
 static NSDictionary* CLRawMeteringPreferenceSnapshot(NSDictionary** outRawDict) {
-    NSString* path = @"/var/mobile/Library/Preferences/com.apple.smartcharging.topoffprotection.plist";
+    NSString* path = CLRawMeteringPrefPath();
     NSMutableDictionary* out = [NSMutableDictionary dictionary];
     out[@"source"] = @"preferences_disk";
     out[@"path"] = path;
@@ -1228,6 +1280,10 @@ static NSDictionary* CLRawBatteryMeteringReport(void) {
     report[@"read_only"] = @YES;
     report[@"started_at"] = @(started.timeIntervalSince1970);
     report[@"started_at_iso"] = CLRawMeteringISOString(started);
+    // A2 只读自证：采样前后各取一次偏好文件元数据与 PowerUIAgent 进程快照，
+    // 由响应自身证明本次采样没有写入偏好、没有重启进程。
+    NSDictionary* prefStatBefore = CLRawMeteringFileStat(CLRawMeteringPrefPath());
+    NSDictionary* powerUIBefore = CLRawMeteringProcessSnapshot("PowerUIAgent");
 
     io_service_t serv = IO_OBJECT_NULL;
     NSString* matched = nil;
@@ -1268,7 +1324,7 @@ static NSDictionary* CLRawBatteryMeteringReport(void) {
     NSDictionary* properties = (__bridge_transfer NSDictionary*)props;
     report[@"status"] = @"ok";
     // B4：顺序读取，记录实际读取顺序；不宣称原子快照。
-    report[@"read_order"] = @[@"service", @"raw_properties", @"preferences", @"comparison"];
+    report[@"read_order"] = @[@"proof_before", @"service", @"raw_properties", @"preferences", @"comparison", @"proof_after"];
 
     NSArray* sourceNames = @[@"BatteryData", @"BatteryFCCData"];
     NSArray* fieldNames = @[@"DOD0", @"Qmax", @"ITMiscStatus", @"Dod0AtQualifiedQmax", @"ShutDownDOD0"];
@@ -1326,6 +1382,26 @@ static NSDictionary* CLRawBatteryMeteringReport(void) {
         comparison[@"values_match"] = [NSNull null];
     }
     report[@"comparison"] = comparison;
+
+    // A2 只读自证（采样后）：与采样前的快照比较，响应自带「是否发生变化」。
+    NSDictionary* prefStatAfter = CLRawMeteringFileStat(CLRawMeteringPrefPath());
+    NSDictionary* powerUIAfter = CLRawMeteringProcessSnapshot("PowerUIAgent");
+    id beforeMtime = prefStatBefore[@"mtime_epoch"];
+    id afterMtime = prefStatAfter[@"mtime_epoch"];
+    BOOL mtimeSame = (beforeMtime == nil && afterMtime == nil) || [beforeMtime isEqual:afterMtime];
+    id beforeSize = prefStatBefore[@"size"];
+    id afterSize = prefStatAfter[@"size"];
+    BOOL sizeSame = (beforeSize == nil && afterSize == nil) || [beforeSize isEqual:afterSize];
+    BOOL prefUnchanged = mtimeSame && sizeSame
+        && [prefStatBefore[@"status"] isEqual:prefStatAfter[@"status"]];
+    BOOL powerUIUnchanged = [powerUIBefore isEqual:powerUIAfter];
+    report[@"readonly_proof"] = @{
+        @"preferences": @{ @"before": prefStatBefore, @"after": prefStatAfter,
+                           @"unchanged": @(prefUnchanged) },
+        @"powerui_agent": @{ @"before": powerUIBefore, @"after": powerUIAfter,
+                             @"unchanged": @(powerUIUnchanged) },
+        @"note": @"same_capture_before_after",
+    };
 
     NSDate* finished = [NSDate date];
     report[@"finished_at"] = @(finished.timeIntervalSince1970);

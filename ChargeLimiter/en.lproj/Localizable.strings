@@ -588,3 +588,5 @@ Off: stop all control and restore the system state.";
 "完成" = "Done";
 "请先采集原始计量数据。" = "Capture raw metering data first.";
 "原始计量采样 JSON 已复制到剪贴板。" = "Raw metering snapshot JSON copied to the clipboard.";
+"只读自证：偏好与进程均未变化" = "Read-only proof: preference and process unchanged";
+"只读自证：检测到变化，请检查" = "Read-only proof: change detected, please check";

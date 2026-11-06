@@ -64,6 +64,9 @@ class MCLRawMeteringContractTests(unittest.TestCase):
 
     def _metering_functions(self):
         return {
+            "pref_path": clean_body(self.daemon, "static NSString* CLRawMeteringPrefPath(void) {"),
+            "file_stat": clean_body(self.daemon, "static NSDictionary* CLRawMeteringFileStat(NSString* path) {"),
+            "process": clean_body(self.daemon, "static NSDictionary* CLRawMeteringProcessSnapshot(const char* name) {"),
             "iso": clean_body(self.daemon, "static NSString* CLRawMeteringISOString(NSDate* date) {"),
             "encode": clean_body(self.daemon, "static NSDictionary* CLRawMeteringEncodeValue(id value) {"),
             "field": clean_body(self.daemon, "static NSDictionary* CLRawMeteringField(NSString* field, id rawValue) {"),
@@ -130,12 +133,70 @@ class MCLRawMeteringContractTests(unittest.TestCase):
 
     def test_read_order_and_time_boundaries(self):
         body = self._report_body()
-        self.assertIn('report[@"read_order"] = @[@"service", @"raw_properties", @"preferences", @"comparison"];', body)
+        self.assertIn(
+            'report[@"read_order"] = @[@"proof_before", @"service", @"raw_properties", '
+            '@"preferences", @"comparison", @"proof_after"];', body)
         self.assertIn('report[@"started_at"]', body)
         self.assertIn('report[@"started_at_iso"]', body)
         self.assertIn('report[@"finished_at"]', body)
         self.assertIn('report[@"finished_at_iso"]', body)
         self.assertIn('report[@"duration_ms"]', body)
+
+    def test_schema_and_read_only_flags(self):
+        body = self._report_body()
+        self.assertIn('report[@"schema"] = @"comet.raw-metering.v1";', body)
+        self.assertIn('report[@"read_only"] = @YES;', body)
+
+    def test_readonly_proof_before_after_and_computed(self):
+        body = self._report_body()
+        self.assertIn("CLRawMeteringFileStat(CLRawMeteringPrefPath())", body)
+        self.assertIn('CLRawMeteringProcessSnapshot("PowerUIAgent")', body)
+        self.assertIn('report[@"readonly_proof"]', body)
+        # unchanged 必须是真实比较，不能是常量
+        self.assertIn("BOOL mtimeSame = (beforeMtime == nil && afterMtime == nil) || [beforeMtime isEqual:afterMtime];", body)
+        self.assertIn("BOOL sizeSame = (beforeSize == nil && afterSize == nil) || [beforeSize isEqual:afterSize];", body)
+        self.assertIn("BOOL prefUnchanged = mtimeSame && sizeSame", body)
+        self.assertIn('"unchanged": @(prefUnchanged)', body)
+        self.assertIn('"unchanged": @(powerUIUnchanged)', body)
+        self.assertIn('@"note": @"same_capture_before_after"', body)
+
+    def test_readonly_snapshots_use_read_only_apis(self):
+        funcs = self._metering_functions()
+        self.assertIn("stat(", funcs["file_stat"])
+        self.assertNotIn("open(", funcs["file_stat"])
+        self.assertIn("sysctl(mib, 3, nullptr, &length, nullptr, 0)", funcs["process"])
+        self.assertIn("sysctl(mib, 3, list, &length, nullptr, 0)", funcs["process"])
+        for forbidden in ("kill(", "signal(", "spawn(", "IORegistryEntrySetCFProperty"):
+            self.assertNotIn(forbidden, funcs["process"])
+            self.assertNotIn(forbidden, funcs["file_stat"])
+
+    def test_service_identity_success_branches(self):
+        body = self._metering_functions()["service"]
+        class_block = braced_block(body, body.index("if (IOObjectGetClass"))
+        self.assertIn('info[@"class"]', class_block)
+        name_block = braced_block(body, body.index("if (IORegistryEntryGetName"))
+        self.assertIn('info[@"name"]', name_block)
+        id_block = braced_block(body, body.index("if (IORegistryEntryGetRegistryEntryID"))
+        self.assertIn('info[@"entry_id"] = @(entryID);', id_block)
+
+    def test_matched_service_in_both_paths(self):
+        body = self._report_body()
+        self.assertGreaterEqual(body.count('report[@"matched_service"]'), 2)
+
+    def test_source_level_type_mismatch(self):
+        body = self._report_body()
+        self.assertIn('sourceOut[@"status"] = @"type_mismatch";', body)
+        self.assertIn('sourceOut[@"actual_type"] = NSStringFromClass([rawSource class])', body)
+
+    def test_values_match_expression_exact(self):
+        body = self._report_body()
+        self.assertIn(
+            'comparison[@"values_match"] = @([(NSArray*)rawDod0 isEqualToArray:(NSArray*)prefDod0]);',
+            body)
+        # 只允许「整组比较」与「null 分支」两处赋值；出现第三处（如死语句 + 恒真）即失败
+        self.assertEqual(body.count('comparison[@"values_match"] ='), 2)
+        self.assertNotIn('comparison[@"values_match"] = @YES;', body)
+        self.assertNotIn('comparison[@"values_match"] = @NO;', body)
 
     def test_type_guard_before_subscripting_sources(self):
         body = self._report_body()
@@ -163,8 +224,11 @@ class MCLRawMeteringContractTests(unittest.TestCase):
             "setObject:forKey",
             "writeToFile",
             "spawn(",
+            "kill(",
             "killall",
-            "PowerUIAgent",
+            "signal(",
+            "pkill",
+            "launchctl",
             "NSUserDefaults",
             "exit(",
         ]
@@ -206,6 +270,12 @@ class MCLRawMeteringContractTests(unittest.TestCase):
         copy_body = clean_body(self.adv, "- (void)copyMCLDiagnosticsTapped:(UITapGestureRecognizer *)tap {")
         self.assertIn('payload[@"last_raw_metering"]', copy_body)
 
+        summary = clean_body(self.adv, "- (NSString *)rawMeteringSummaryMessage:(NSDictionary *)result {")
+        self.assertIn('result[@"readonly_proof"]', summary)
+        self.assertIn('proof[@"preferences"][@"unchanged"]', summary)
+        self.assertIn('proof[@"powerui_agent"][@"unchanged"]', summary)
+        self.assertIn("只读自证：偏好与进程均未变化", summary)
+
     def test_bilingual_keys_present(self):
         keys = [
             '"采集原始计量数据"',
@@ -215,6 +285,7 @@ class MCLRawMeteringContractTests(unittest.TestCase):
             '"不可用"',
             '"原始值与偏好不一致：偏好尚未接住新值。"',
             '"复制 JSON"',
+            '"只读自证：偏好与进程均未变化"',
         ]
         for path in (STRINGS_EN, STRINGS_ZH):
             text = path.read_text()
