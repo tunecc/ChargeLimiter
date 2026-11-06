@@ -191,7 +191,9 @@ class MCLRawMeteringContractTests(unittest.TestCase):
         self.assertIn('matched = @"AppleSmartBattery";', body[:power_at])
         # 两支必须各自写入与探测结果一致的身份（fallback 不得写成 Apple）
         self.assertIn('matched = @"IOPMPowerSource";', body)
-        self.assertEqual(body.count("matched = @"), 2)
+        # 用正则统计赋值，等价拼写（括号/copy/变量中转）同样会被抓到
+        body_wo_decl = body.replace("NSString* matched = nil;", "")
+        self.assertEqual(len(re.findall(r"\bmatched\s*=", body_wo_decl)), 2)
         apple_guard = body.index("if (serv != IO_OBJECT_NULL) {")
         self.assertIn('matched = @"AppleSmartBattery";', braced_block(body, apple_guard))
         fallback_guard = body.index("if (serv != IO_OBJECT_NULL) {", power_at)
@@ -312,6 +314,12 @@ class MCLRawMeteringContractTests(unittest.TestCase):
         self.assertIn('annotated[@"previous_capture"]', run_body)
         self.assertIn('@"raw_dod0_changed"', run_body)
         self.assertIn("BOOL currentAvailable = (currentDOD0 != nil && currentDOD0 != (id)[NSNull null]);", run_body)
+        # 比较分支与保存分支各有一处守卫，两处都必须保留
+        self.assertEqual(run_body.count("if (currentAvailable) {"), 2)
+        first_guard = run_body.index("if (currentAvailable) {")
+        self.assertIn('@"raw_dod0_changed"', braced_block(run_body, first_guard))
+        second_guard = run_body.index("if (currentAvailable) {", first_guard + 1)
+        self.assertIn("self.lastRawMeteringDOD0 = currentDOD0;", braced_block(run_body, second_guard))
         self.assertIn('@"raw_dod0_changed": [NSNull null]', run_body)
         self.assertIn('@"reason": @"current_unavailable"', run_body)
         self.assertIn("if (currentAvailable) {", run_body)
