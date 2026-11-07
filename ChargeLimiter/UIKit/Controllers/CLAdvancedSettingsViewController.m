@@ -953,6 +953,7 @@ static const NSInteger CLAdvDisableSmartChargeTag = 311;
 static const NSInteger CLAdvRestoreSmartChargeTag = 316;
 static const NSInteger CLAdvMCLCopyReportRowTag = 930;   // 复制 MCL 诊断报告（只读）
 static const NSInteger CLAdvMCLRepairRowTag = 931;       // 强制修复 80% 限制（B7/D1 主开关关闭时保留）
+static const NSInteger CLAdvMCLRawMeteringRowTag = 932; // 采集原始计量数据（只读）
 static const NSInteger CLAdvHoldModeBandTag = 305;
 static const NSInteger CLAdvHoldModeBehaviorTag = 313;
 static const NSInteger CLAdvAccChargeMainTag = 399;       // 加速充电主开关（含 disclosure）
@@ -978,6 +979,8 @@ static const NSInteger CLAdvAccChargeLPMTag = 405;
 @property (nonatomic, strong, nullable) CLAdvSettingsCard *repairCard;
 @property (nonatomic, copy, nullable) NSDictionary *lastMCLDiagnostics;
 @property (nonatomic, copy, nullable) NSDictionary *lastMCLRepairResult; // 最近一次 MCL 强制修复响应（复制导出附 last_repair）
+@property (nonatomic, copy, nullable) NSDictionary *lastRawMeteringResult; // 最近一次原始计量采样（只读）
+@property (nonatomic, strong, nullable) id lastRawMeteringDOD0;            // 上一次采样的原始 DOD0，用于对比是否变化
 @end
 
 @implementation CLPolicyDiagnosticsViewController
@@ -1138,6 +1141,14 @@ static const NSInteger CLAdvAccChargeLPMTag = 405;
     [self addDiagnosticRowToCard:mclCard key:@"mcl_l3" icon:@"waveform.path" title:CLL(@"执行层证据") color:[UIColor systemOrangeColor]];
     [mclCard addSeparator];
     [self addDiagnosticRowToCard:mclCard key:@"mcl_gate" icon:@"gauge.with.needle" title:CLL(@"计量数据空转") color:[UIColor systemPurpleColor]];
+    [mclCard addSeparator];
+    [mclCard addPickerRowWithIcon:@"waveform.path.ecg"
+                            title:CLL(@"采集原始计量数据")
+                            value:CLL(@"采集")
+                            color:[UIColor systemGreenColor]
+                              tag:CLAdvMCLRawMeteringRowTag
+                           target:self
+                           action:@selector(captureRawMeteringTapped:)];
     [mclCard addSeparator];
     [mclCard addPickerRowWithIcon:@"doc.on.doc"
                             title:CLL(@"复制 MCL 诊断报告")
@@ -1962,6 +1973,10 @@ static const NSInteger CLAdvAccChargeLPMTag = 405;
     if (self.lastMCLRepairResult != nil) {
         payload[@"last_repair"] = self.lastMCLRepairResult;
     }
+    // mcl-raw-metering：把最近一次只读原始计量采样一并带出，便于与偏好值对照。
+    if (self.lastRawMeteringResult != nil) {
+        payload[@"last_raw_metering"] = self.lastRawMeteringResult;
+    }
     NSData *data = [NSJSONSerialization dataWithJSONObject:payload options:NSJSONWritingPrettyPrinted error:nil];
     NSString *text = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"";
     [UIPasteboard generalPasteboard].string = text ?: @"";
@@ -2013,6 +2028,142 @@ static const NSInteger CLAdvAccChargeLPMTag = 405;
             }
         }
     }
+}
+
+// 只读原始计量采样（mcl-raw-metering）：不写任何系统状态；结果只用于取证。
+- (void)captureRawMeteringTapped:(UITapGestureRecognizer *)tap {
+    [self runRawMeteringCapture];
+}
+
+- (void)runRawMeteringCapture {
+    [self setRawMeteringRowEnabled:NO];
+    __weak typeof(self) weakSelf = self;
+    [[CLAPIClient shared] getRawBatteryMeteringWithCompletion:^(NSDictionary *response, NSError *error) {
+        __strong typeof(self) self = weakSelf;
+        if (!self) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self setRawMeteringRowEnabled:YES];
+            NSDictionary *result = (error == nil && [response isKindOfClass:[NSDictionary class]]) ? response[@"data"] : nil;
+            if (![result isKindOfClass:[NSDictionary class]]) {
+                [self presentInfoAlertWithTitle:CLL(@"采样失败") message:CLL(@"无法连接守护进程")];
+                return;
+            }
+            // 与上一次采样对照：只在本次会话内保留，用于观察原始 DOD0 是否变化。
+            NSMutableDictionary *annotated = [result mutableCopy];
+            id currentDOD0 = result[@"comparison"][@"raw_dod0"];
+            BOOL currentAvailable = (currentDOD0 != nil && currentDOD0 != (id)[NSNull null]);
+            if (self.lastRawMeteringDOD0 != nil) {
+                if (currentAvailable) {
+                    BOOL changed = ![self.lastRawMeteringDOD0 isEqual:currentDOD0];
+                    annotated[@"previous_capture"] = @{
+                        @"raw_dod0": self.lastRawMeteringDOD0,
+                        @"raw_dod0_changed": @(changed),
+                    };
+                } else {
+                    // 本次原始值不可用：拿旧值比较会误报「已变化」，这里只记录不可比。
+                    annotated[@"previous_capture"] = @{
+                        @"raw_dod0": self.lastRawMeteringDOD0,
+                        @"raw_dod0_changed": [NSNull null],
+                        @"reason": @"current_unavailable",
+                    };
+                }
+            }
+            if (currentAvailable) {
+                self.lastRawMeteringDOD0 = currentDOD0;
+            }
+            self.lastRawMeteringResult = annotated;
+            UIAlertController *alert = [UIAlertController alertControllerWithTitle:CLL(@"原始计量采样")
+                                                                           message:[self rawMeteringSummaryMessage:annotated]
+                                                                    preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:CLL(@"复制 JSON") style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                [self copyRawMeteringJSON];
+            }]];
+            [alert addAction:[UIAlertAction actionWithTitle:CLL(@"完成") style:UIAlertActionStyleCancel handler:nil]];
+            [self presentViewController:alert animated:YES completion:nil];
+        });
+    }];
+}
+
+- (void)setRawMeteringRowEnabled:(BOOL)enabled {
+    for (UIView *card in self.mainStack.arrangedSubviews) {
+        if (![card isKindOfClass:[CLAdvSettingsCard class]]) continue;
+        CLAdvSettingsCard *mclCard = (CLAdvSettingsCard *)card;
+        for (UIView *row in mclCard.contentStack.arrangedSubviews) {
+            if (row.tag == CLAdvMCLRawMeteringRowTag) {
+                row.userInteractionEnabled = enabled;
+                row.alpha = enabled ? 1.0 : 0.5;
+            }
+        }
+    }
+}
+
+- (NSString *)rawMeteringDOD0Text:(id)value {
+    if (value == nil || value == (id)[NSNull null]) {
+        return CLL(@"不可用");
+    }
+    if ([value isKindOfClass:[NSArray class]]) {
+        NSArray *array = (NSArray *)value;
+        if (array.count == 0) return @"[]";
+        return [NSString stringWithFormat:@"%@ (%lu)", array[0], (unsigned long)array.count];
+    }
+    return [value description];
+}
+
+- (NSString *)rawMeteringSummaryMessage:(NSDictionary *)result {
+    NSString *status = result[@"status"];
+    if ([status isEqualToString:@"service_unavailable"]) {
+        return CLL(@"未找到电池服务，采样失败。");
+    }
+    if (![status isEqualToString:@"ok"]) {
+        return [NSString stringWithFormat:CLL(@"采样失败：%@"), status ?: @"unknown"];
+    }
+    NSDictionary *comparison = [result[@"comparison"] isKindOfClass:[NSDictionary class]] ? result[@"comparison"] : @{};
+    NSDictionary *derived = result[@"preferences"][@"derived"];
+    NSMutableString *message = [NSMutableString string];
+    [message appendFormat:@"%@\n", [NSString stringWithFormat:CLL(@"原始 DOD0：%@"), [self rawMeteringDOD0Text:comparison[@"raw_dod0"]]]];
+    [message appendFormat:@"%@\n", [NSString stringWithFormat:CLL(@"偏好 lastDOD0：%@"), [self rawMeteringDOD0Text:comparison[@"pref_lastDOD0"]]]];
+    if (derived[@"dod0_age_days"] != nil) {
+        [message appendFormat:@"%@\n", [NSString stringWithFormat:CLL(@"偏好时间戳空转：%.1f 天"), [derived[@"dod0_age_days"] doubleValue]]];
+    }
+    NSDictionary *previous = [result[@"previous_capture"] isKindOfClass:[NSDictionary class]] ? result[@"previous_capture"] : nil;
+    id changedFlag = previous[@"raw_dod0_changed"];
+    if ([changedFlag isKindOfClass:[NSNumber class]]) {
+        [message appendFormat:@"%@\n", [changedFlag boolValue]
+            ? CLL(@"与上次相比：原始 DOD0 已变化")
+            : CLL(@"与上次相比：原始 DOD0 未变化")];
+    } else if (previous != nil) {
+        [message appendFormat:@"%@\n", CLL(@"本次原始 DOD0 不可用，未进行变化比较。")];
+    }
+    if (comparison[@"values_match"] != nil && comparison[@"values_match"] != (id)[NSNull null]) {
+        [message appendFormat:@"%@\n", [comparison[@"values_match"] boolValue]
+            ? CLL(@"原始值与偏好一致。")
+            : CLL(@"原始值与偏好不一致：偏好尚未接住新值。")];
+    }
+    NSDictionary *proof = [result[@"readonly_proof"] isKindOfClass:[NSDictionary class]] ? result[@"readonly_proof"] : nil;
+    id prefFlag = proof[@"preferences"][@"unchanged"];
+    id procFlag = proof[@"powerui_agent"][@"unchanged"];
+    if ([prefFlag isKindOfClass:[NSNumber class]] && [procFlag isKindOfClass:[NSNumber class]]) {
+        BOOL prefSame = [prefFlag boolValue];
+        BOOL processSame = [procFlag boolValue];
+        [message appendFormat:@"%@\n", (prefSame && processSame)
+            ? CLL(@"只读自证：偏好与进程均未变化")
+            : CLL(@"只读自证：检测到变化，请检查")];
+    } else if (proof != nil) {
+        [message appendFormat:@"%@\n", CLL(@"只读自证：采样不可用（部分快照失败）")];
+    }
+    [message appendString:CLL(@"完整字段请复制 JSON 查看。")];
+    return message;
+}
+
+- (void)copyRawMeteringJSON {
+    if (self.lastRawMeteringResult == nil) {
+        [self presentInfoAlertWithTitle:CLL(@"尚无结果") message:CLL(@"请先采集原始计量数据。")];
+        return;
+    }
+    NSData *data = [NSJSONSerialization dataWithJSONObject:self.lastRawMeteringResult options:NSJSONWritingPrettyPrinted error:nil];
+    NSString *text = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"";
+    [UIPasteboard generalPasteboard].string = text ?: @"";
+    [self presentInfoAlertWithTitle:CLL(@"已复制") message:CLL(@"原始计量采样 JSON 已复制到剪贴板。")];
 }
 
 // 成功/失败/分支文案（Design Doc 3.4-⑥：三分支区分 + 重启建议；delta spec：分层证据展示）

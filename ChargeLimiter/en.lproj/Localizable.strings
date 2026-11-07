@@ -567,3 +567,28 @@ Off: stop all control and restore the system state.";
 "空转满 18 天后再点「强制修复 80% 限制」将自动清理。" = "After 18 days of staleness, tapping Force Repair 80% Limit will auto-clear it.";
 "DOD0 数据已刷新，但 QMax 或满充判据仍然过期，限制仍会被中和；请按上面的校准流程完成一次满充校准。" = "DOD0 data was refreshed, but the QMax or full-charge criterion is still stale, so the limit will still be neutralized. Complete a full-charge calibration using the steps above.";
 "自动清理未成功（写入或 PowerUIAgent 重启未确认），限制仍可能被中和；请按上面的校准流程手动处理。" = "Auto-clear did not succeed (preference write or PowerUIAgent restart was not confirmed), so the limit may still be neutralized. Follow the calibration steps above manually.";
+
+/* 原始计量采样（mcl-raw-metering）：只读取证 */
+"采集原始计量数据" = "Capture Raw Metering";
+"采集" = "Capture";
+"原始计量采样" = "Raw Metering Snapshot";
+"采样失败" = "Capture Failed";
+"未找到电池服务，采样失败。" = "Battery service not found; capture failed.";
+"采样失败：%@" = "Capture failed: %@";
+"原始 DOD0：%@" = "Raw DOD0: %@";
+"偏好 lastDOD0：%@" = "Preference lastDOD0: %@";
+"不可用" = "Unavailable";
+"偏好时间戳空转：%.1f 天" = "Preference timestamp stale for %.1f days";
+"与上次相比：原始 DOD0 已变化" = "Compared with last capture: raw DOD0 changed";
+"与上次相比：原始 DOD0 未变化" = "Compared with last capture: raw DOD0 unchanged";
+"原始值与偏好一致。" = "Raw value matches the preference.";
+"原始值与偏好不一致：偏好尚未接住新值。" = "Raw value differs from the preference: the preference has not picked up the new value.";
+"完整字段请复制 JSON 查看。" = "Copy the JSON to view all fields.";
+"复制 JSON" = "Copy JSON";
+"完成" = "Done";
+"请先采集原始计量数据。" = "Capture raw metering data first.";
+"原始计量采样 JSON 已复制到剪贴板。" = "Raw metering snapshot JSON copied to the clipboard.";
+"只读自证：偏好与进程均未变化" = "Read-only proof: preference and process unchanged";
+"只读自证：检测到变化，请检查" = "Read-only proof: change detected, please check";
+"本次原始 DOD0 不可用，未进行变化比较。" = "Raw DOD0 is unavailable in this capture; no comparison was made.";
+"只读自证：采样不可用（部分快照失败）" = "Read-only proof unavailable (partial snapshot failed)";

@@ -302,6 +302,20 @@ static int CLStartDaemonBestEffort(void) {
 - (NSDictionary *)mockResponseForAPI:(NSString *)api params:(NSDictionary *)params {
     if ([api isEqualToString:@"get_bat_info"]) {
         return [self mockBatteryInfo];
+    } else if ([api isEqualToString:@"get_raw_battery_metering"]) {
+        // 模拟只读原始计量采样：固定结构，便于无越狱环境验证 UI 流程。
+        return @{@"status": @0, @"data": @{
+            @"schema": @"comet.raw-metering.v1",
+            @"read_only": @YES,
+            @"status": @"ok",
+            @"matched_service": @"AppleSmartBattery",
+            @"service": @{@"class": @"AppleSmartBattery", @"name": @"AppleSmartBattery", @"entry_id": @0},
+            @"read_order": @[@"service", @"raw_properties", @"preferences", @"comparison"],
+            @"raw_sources": @{},
+            @"preferences": @{@"status": @"ok", @"source": @"preferences_disk", @"values": @{}},
+            @"comparison": @{@"raw_dod0": @[@9338], @"pref_lastDOD0": @[@9338],
+                             @"values_match": @YES, @"raw_dod0_source": @"BatteryData"},
+        }};
     } else if ([api isEqualToString:@"get_conf"]) {
         return [self mockConfig];
    } else if ([api isEqualToString:@"set_conf"]) {
@@ -643,6 +657,10 @@ static int CLStartDaemonBestEffort(void) {
 
 - (void)repairMCLLimitWithCompletion:(nullable CLAPICallback)completion {
     [self sendRequest:@{@"api": @"repair_mcl_limit"} completion:completion];
+}
+
+- (void)getRawBatteryMeteringWithCompletion:(nullable CLAPICallback)completion {
+    [self sendRequest:@{@"api": @"get_raw_battery_metering"} completion:completion];
 }
 
 - (void)getStatisticsWithConf:(NSDictionary *)conf completion:(CLAPICallback)completion {

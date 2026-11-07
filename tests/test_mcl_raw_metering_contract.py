@@ -1,0 +1,373 @@
+from pathlib import Path
+import re
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+DAEMON_MM = ROOT / "ChargeLimiter" / "daemon.mm"
+API_CLIENT_H = ROOT / "ChargeLimiter" / "UIKit" / "CLAPIClient.h"
+API_CLIENT_M = ROOT / "ChargeLimiter" / "UIKit" / "CLAPIClient.m"
+ADV_SETTINGS_M = ROOT / "ChargeLimiter" / "UIKit" / "Controllers" / "CLAdvancedSettingsViewController.m"
+STRINGS_EN = ROOT / "ChargeLimiter" / "en.lproj" / "Localizable.strings"
+STRINGS_ZH = ROOT / "ChargeLimiter" / "zh-Hans.lproj" / "Localizable.strings"
+
+
+def function_body(source: str, signature: str) -> str:
+    start = source.index(signature)
+    brace = source.index("{", start)
+    depth = 0
+    for index in range(brace, len(source)):
+        if source[index] == "{":
+            depth += 1
+        elif source[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return source[brace + 1:index]
+    raise AssertionError(f"unterminated function: {signature}")
+
+
+def braced_block(source: str, start: int) -> str:
+    brace = source.index("{", start)
+    depth = 0
+    for index in range(brace, len(source)):
+        if source[index] == "{":
+            depth += 1
+        elif source[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return source[brace + 1:index]
+    raise AssertionError("unterminated block")
+
+
+def strip_comments(source: str) -> str:
+    """去掉块注释与行注释：断言只看代码，不被注释里的同名 token 误导。"""
+    source = re.sub(r"/\*.*?\*/", "", source, flags=re.S)
+    source = re.sub(r"//[^\n]*", "", source)
+    return source
+
+
+def clean_body(source: str, signature: str) -> str:
+    return strip_comments(function_body(source, signature))
+
+
+class MCLRawMeteringContractTests(unittest.TestCase):
+    """mcl-raw-metering：只读原始计量采样（BatteryData/BatteryFCCData 白名单字段 + 服务身份 +
+    PowerUI 偏好快照）。断言按数组字面量与字段路径锚定，避免因同名 token 出现在别处而恒真。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.daemon = DAEMON_MM.read_text()
+        cls.adv = ADV_SETTINGS_M.read_text()
+
+    def _report_body(self):
+        return clean_body(self.daemon, "static NSDictionary* CLRawBatteryMeteringReport(void) {")
+
+    def _metering_functions(self):
+        return {
+            "pref_path": clean_body(self.daemon, "static NSString* CLRawMeteringPrefPath(void) {"),
+            "file_stat": clean_body(self.daemon, "static NSDictionary* CLRawMeteringFileStat(NSString* path) {"),
+            "process": clean_body(self.daemon, "static NSDictionary* CLRawMeteringProcessSnapshot(const char* name) {"),
+            "iso": clean_body(self.daemon, "static NSString* CLRawMeteringISOString(NSDate* date) {"),
+            "encode": clean_body(self.daemon, "static NSDictionary* CLRawMeteringEncodeValue(id value) {"),
+            "field": clean_body(self.daemon, "static NSDictionary* CLRawMeteringField(NSString* field, id rawValue) {"),
+            "service": clean_body(self.daemon, "static NSDictionary* CLRawMeteringServiceSnapshot(io_service_t serv) {"),
+            "prefs": clean_body(self.daemon, "static NSDictionary* CLRawMeteringPreferenceSnapshot(NSDictionary** outRawDict) {"),
+            "report": self._report_body(),
+        }
+
+    def _api_branch(self):
+        marker = '[api isEqualToString:@"get_raw_battery_metering"]'
+        start = self.daemon.index(marker)
+        return strip_comments(braced_block(self.daemon, start))
+
+    def test_daemon_api_registered(self):
+        self.assertIn('[api isEqualToString:@"get_raw_battery_metering"]', self.daemon)
+        self.assertIn("CLRawBatteryMeteringReport()", self._api_branch())
+
+    def test_master_off_whitelist_includes_read_only_api(self):
+        start = self.daemon.index("allowedAPIs = [NSSet setWithArray:@[")
+        block = self.daemon[start:self.daemon.index("]];", start)]
+        self.assertIn('@"get_raw_battery_metering"', block)
+
+    def test_whitelist_fields_and_sources_anchored_on_literals(self):
+        body = self._report_body()
+        self.assertIn(
+            'NSArray* sourceNames = @[@"BatteryData", @"BatteryFCCData"];', body)
+        self.assertIn(
+            'NSArray* fieldNames = @[@"DOD0", @"Qmax", @"ITMiscStatus", @"Dod0AtQualifiedQmax", @"ShutDownDOD0"];',
+            body)
+        # 身份类字段不得进入白名单
+        self.assertNotIn('@"Serial"', body)
+
+    def test_missing_and_type_mismatch_semantics(self):
+        body = clean_body(self.daemon, "static NSDictionary* CLRawMeteringField(NSString* field, id rawValue) {")
+        self.assertIn('@{ @"status": @"missing" }', body)
+        self.assertIn('out[@"status"] = @"type_mismatch";', body)
+        self.assertIn('out[@"expected_type"] = @"array";', body)
+
+    def test_service_identity_recorded(self):
+        body = self._metering_functions()["service"]
+        self.assertIn("IOObjectGetClass", body)
+        self.assertIn("IORegistryEntryGetName", body)
+        self.assertIn("IORegistryEntryGetRegistryEntryID", body)
+        for key in ("class", "name", "entry_id"):
+            self.assertIn(f'info[@"{key}"]', body)
+
+    def test_error_statuses_explicit(self):
+        body = self._report_body()
+        self.assertIn('report[@"status"] = @"service_unavailable";', body)
+        self.assertIn('report[@"status"] = @"read_failed";', body)
+        self.assertIn('report[@"read_rc"] = @(kr);', body)
+        self.assertIn('report[@"matched_service"]', body)
+
+    def test_raw_and_preferences_are_separated(self):
+        body = self._report_body()
+        self.assertIn('report[@"raw_sources"]', body)
+        self.assertIn('report[@"preferences"]', body)
+        self.assertIn('report[@"comparison"]', body)
+        self.assertIn('comparison[@"values_match"]', body)
+        prefs = self._metering_functions()["prefs"]
+        self.assertIn('@"preferences_disk"', prefs)
+        self.assertIn('@"derived_not_raw"', prefs)
+        self.assertIn('@"lastDOD0Update"', prefs)
+
+    def test_read_order_and_time_boundaries(self):
+        body = self._report_body()
+        self.assertIn(
+            'report[@"read_order"] = @[@"proof_before", @"service", @"raw_properties", '
+            '@"preferences", @"comparison", @"proof_after"];', body)
+        self.assertIn('report[@"started_at"]', body)
+        self.assertIn('report[@"started_at_iso"]', body)
+        self.assertIn('report[@"finished_at"]', body)
+        self.assertIn('report[@"finished_at_iso"]', body)
+        self.assertIn('report[@"duration_ms"]', body)
+
+    def test_schema_and_read_only_flags(self):
+        body = self._report_body()
+        self.assertIn('report[@"schema"] = @"comet.raw-metering.v1";', body)
+        self.assertIn('report[@"read_only"] = @YES;', body)
+
+    def test_readonly_proof_before_after_and_computed(self):
+        body = self._report_body()
+        # 前后各一次独立读取，不得复用 before 快照
+        self.assertIn("NSDictionary* prefStatBefore = CLRawMeteringFileStat(CLRawMeteringPrefPath());", body)
+        self.assertIn("NSDictionary* prefStatAfter = CLRawMeteringFileStat(CLRawMeteringPrefPath());", body)
+        self.assertIn('NSDictionary* powerUIBefore = CLRawMeteringProcessSnapshot("PowerUIAgent");', body)
+        self.assertIn('NSDictionary* powerUIAfter = CLRawMeteringProcessSnapshot("PowerUIAgent");', body)
+        self.assertNotIn("prefStatAfter = prefStatBefore", body)
+        self.assertNotIn("powerUIAfter = powerUIBefore", body)
+        # 只有前后都成功观测才给 unchanged；失败必须是 null + unavailable
+        self.assertIn('BOOL prefObserved = [prefStatBefore[@"status"] isEqualToString:@"ok"]', body)
+        self.assertIn('&& [prefStatAfter[@"status"] isEqualToString:@"ok"];', body)
+        self.assertIn('BOOL procObserved = [powerUIBefore[@"status"] isEqualToString:@"ok"]', body)
+        self.assertIn('&& [powerUIAfter[@"status"] isEqualToString:@"ok"];', body)
+        self.assertIn("id prefUnchanged = [NSNull null];", body)
+        self.assertIn("if (prefObserved) {", body)
+        self.assertIn("id procUnchanged = [NSNull null];", body)
+        self.assertIn("if (procObserved) {", body)
+        self.assertIn('[prefStatBefore[@"mtime_epoch"] isEqual:prefStatAfter[@"mtime_epoch"]]', body)
+        self.assertIn('[prefStatBefore[@"size"] isEqual:prefStatAfter[@"size"]]', body)
+        normalize = lambda text: re.sub(r"\s+", " ", text).strip()
+        self.assertIn(
+            normalize('prefUnchanged = @([prefStatBefore[@"mtime_epoch"] isEqual:prefStatAfter[@"mtime_epoch"]] '
+                      '&& [prefStatBefore[@"size"] isEqual:prefStatAfter[@"size"]]);'),
+            normalize(body))
+        self.assertNotIn('|| [prefStatBefore[@"size"]', body)
+        self.assertIn("@([powerUIBefore isEqual:powerUIAfter])", body)
+        self.assertIn('@"unchanged": prefUnchanged', body)
+        self.assertIn('@"unchanged": procUnchanged', body)
+        self.assertIn('@"verification": prefObserved ? @"confirmed" : @"unavailable"', body)
+        self.assertIn('@"verification": procObserved ? @"confirmed" : @"unavailable"', body)
+        self.assertIn('@"note": @"same_capture_before_after"', body)
+
+    def test_matched_service_uses_detected_value(self):
+        body = self._report_body()
+        self.assertIn('report[@"matched_service"] = matched;', body)
+        self.assertNotIn('report[@"matched_service"] = @"AppleSmartBattery";', body)
+        # AppleSmartBattery 必须优先于 IOPMPowerSource 探测
+        apple_at = body.index('IOServiceMatching("AppleSmartBattery")')
+        power_at = body.index('IOServiceMatching("IOPMPowerSource")')
+        self.assertLess(apple_at, power_at)
+        self.assertIn('matched = @"AppleSmartBattery";', body[:power_at])
+        # 两支必须各自写入与探测结果一致的身份（fallback 不得写成 Apple）
+        self.assertIn('matched = @"IOPMPowerSource";', body)
+        # 用正则统计赋值，等价拼写（括号/copy/变量中转）同样会被抓到
+        body_wo_decl = body.replace("NSString* matched = nil;", "")
+        self.assertEqual(len(re.findall(r"\bmatched\s*=", body_wo_decl)), 2)
+        apple_guard = body.index("if (serv != IO_OBJECT_NULL) {")
+        self.assertIn('matched = @"AppleSmartBattery";', braced_block(body, apple_guard))
+        fallback_guard = body.index("if (serv != IO_OBJECT_NULL) {", power_at)
+        self.assertIn('matched = @"IOPMPowerSource";', braced_block(body, fallback_guard))
+        # 报告只允许两处赋值：unavailable 的 NSNull 与 matched 变量
+        self.assertEqual(body.count('report[@"matched_service"] ='), 2)
+
+    def test_values_match_block_exact(self):
+        body = self._report_body()
+        block = (
+            'if (rawDod0 != nil && [prefDod0 isKindOfClass:[NSArray class]] && [prefDod0 count] > 0) { '
+            'comparison[@"values_match"] = @([(NSArray*)rawDod0 isEqualToArray:(NSArray*)prefDod0]); '
+            '} else { comparison[@"values_match"] = [NSNull null]; }'
+        )
+        normalize = lambda text: re.sub(r"\s+", " ", text).strip()
+        self.assertIn(normalize(block), normalize(body))
+        for constant in ("@YES", "@NO", "@(1)", "@(0)"):
+            self.assertNotIn(f'comparison[@"values_match"] = {constant};', body)
+
+    def test_readonly_snapshots_use_read_only_apis(self):
+        funcs = self._metering_functions()
+        self.assertIn("stat(", funcs["file_stat"])
+        self.assertNotIn("open(", funcs["file_stat"])
+        self.assertIn("sysctl(mib, 3, nullptr, &length, nullptr, 0)", funcs["process"])
+        self.assertIn("sysctl(mib, 3, list, &length, nullptr, 0)", funcs["process"])
+        for forbidden in ("kill(", "signal(", "spawn(", "IORegistryEntrySetCFProperty"):
+            self.assertNotIn(forbidden, funcs["process"])
+            self.assertNotIn(forbidden, funcs["file_stat"])
+
+    def test_service_identity_success_branches(self):
+        body = self._metering_functions()["service"]
+        class_block = braced_block(body, body.index("if (IOObjectGetClass"))
+        self.assertIn('info[@"class"]', class_block)
+        name_block = braced_block(body, body.index("if (IORegistryEntryGetName"))
+        self.assertIn('info[@"name"]', name_block)
+        id_block = braced_block(body, body.index("if (IORegistryEntryGetRegistryEntryID"))
+        self.assertIn('info[@"entry_id"] = @(entryID);', id_block)
+
+    def test_matched_service_in_both_paths(self):
+        body = self._report_body()
+        self.assertGreaterEqual(body.count('report[@"matched_service"]'), 2)
+
+    def test_source_level_type_mismatch(self):
+        body = self._report_body()
+        self.assertIn('sourceOut[@"status"] = @"type_mismatch";', body)
+        self.assertIn('sourceOut[@"actual_type"] = NSStringFromClass([rawSource class])', body)
+
+    def test_values_match_expression_exact(self):
+        body = self._report_body()
+        self.assertIn(
+            'comparison[@"values_match"] = @([(NSArray*)rawDod0 isEqualToArray:(NSArray*)prefDod0]);',
+            body)
+        # 只允许「整组比较」与「null 分支」两处赋值；出现第三处（如死语句 + 恒真）即失败
+        self.assertEqual(body.count('comparison[@"values_match"] ='), 2)
+        self.assertNotIn('comparison[@"values_match"] = @YES;', body)
+        self.assertNotIn('comparison[@"values_match"] = @NO;', body)
+
+    def test_type_guard_before_subscripting_sources(self):
+        body = self._report_body()
+        self.assertIn(
+            'batteryData = [properties[@"BatteryData"] isKindOfClass:[NSDictionary class]]', body)
+        self.assertIn(
+            'batteryFCCData = [properties[@"BatteryFCCData"] isKindOfClass:[NSDictionary class]]', body)
+        self.assertNotIn('properties[@"BatteryData"][@"DOD0"]', body)
+        self.assertNotIn('properties[@"BatteryFCCData"][@"DOD0"]', body)
+
+    def test_values_match_compares_whole_array(self):
+        body = self._report_body()
+        self.assertIn("isEqualToArray", body)
+        self.assertNotIn("rawDod0[0]", body)
+
+    def test_bool_detected_by_cftype(self):
+        body = self._metering_functions()["encode"]
+        self.assertIn("CFBooleanGetTypeID", body)
+        self.assertNotIn("@encode(BOOL)", body)
+
+    def test_read_only_no_system_writes(self):
+        forbidden = [
+            "IORegistryEntrySetCFProperty",  # 同时覆盖单数与复数
+            "CFPreferencesSet",
+            "setObject:forKey",
+            "writeToFile",
+            "spawn(",
+            "kill(",
+            "killall",
+            "signal(",
+            "pkill",
+            "launchctl",
+            "NSUserDefaults",
+            "exit(",
+        ]
+        bodies = dict(self._metering_functions())
+        bodies["api_branch"] = self._api_branch()
+        for name, body in bodies.items():
+            for token in forbidden:
+                self.assertNotIn(token, body, f"raw metering[{name}] must stay read-only: {token}")
+
+    def test_no_silent_truncation(self):
+        for body in self._metering_functions().values():
+            self.assertNotIn("substringToIndex", body)
+            self.assertNotIn("prefix(", body)
+
+    def test_api_client_exposes_capture_and_mock(self):
+        self.assertIn("getRawBatteryMeteringWithCompletion", API_CLIENT_H.read_text())
+        impl = API_CLIENT_M.read_text()
+        self.assertIn('@"api": @"get_raw_battery_metering"', impl)
+        mock = clean_body(impl, "- (NSDictionary *)mockResponseForAPI:(NSString *)api params:(NSDictionary *)params {")
+        self.assertIn('@"get_raw_battery_metering"', mock)
+        self.assertIn("comet.raw-metering.v1", mock)
+
+    def test_ui_entry_copy_and_previous_capture(self):
+        body = clean_body(self.adv, "- (void)setupContent {")
+        self.assertIn('CLL(@"采集原始计量数据")', body)
+        self.assertIn("CLAdvMCLRawMeteringRowTag", body)
+        self.assertIn("captureRawMeteringTapped:", body)
+
+        run_body = clean_body(self.adv, "- (void)runRawMeteringCapture {")
+        self.assertIn('annotated[@"previous_capture"]', run_body)
+        self.assertIn('@"raw_dod0_changed"', run_body)
+        self.assertIn("BOOL currentAvailable = (currentDOD0 != nil && currentDOD0 != (id)[NSNull null]);", run_body)
+        # 比较分支与保存分支各有一处守卫，两处都必须保留
+        self.assertEqual(run_body.count("if (currentAvailable) {"), 2)
+        first_guard = run_body.index("if (currentAvailable) {")
+        self.assertIn('@"raw_dod0_changed"', braced_block(run_body, first_guard))
+        second_guard = run_body.index("if (currentAvailable) {", first_guard + 1)
+        self.assertIn("self.lastRawMeteringDOD0 = currentDOD0;", braced_block(run_body, second_guard))
+        self.assertIn('@"raw_dod0_changed": [NSNull null]', run_body)
+        self.assertIn('@"reason": @"current_unavailable"', run_body)
+        self.assertIn("if (currentAvailable) {", run_body)
+        self.assertIn("setRawMeteringRowEnabled:NO", run_body)
+        self.assertIn("copyRawMeteringJSON", run_body)
+
+        disable_body = clean_body(self.adv, "- (void)setRawMeteringRowEnabled:(BOOL)enabled {")
+        self.assertIn("row.userInteractionEnabled = enabled", disable_body)
+        self.assertIn("row.alpha = enabled ? 1.0 : 0.5", disable_body)
+
+        copy_body = clean_body(self.adv, "- (void)copyMCLDiagnosticsTapped:(UITapGestureRecognizer *)tap {")
+        self.assertIn('payload[@"last_raw_metering"]', copy_body)
+
+        summary = clean_body(self.adv, "- (NSString *)rawMeteringSummaryMessage:(NSDictionary *)result {")
+        self.assertIn('result[@"readonly_proof"]', summary)
+        self.assertIn('id prefFlag = proof[@"preferences"][@"unchanged"];', summary)
+        self.assertIn('id procFlag = proof[@"powerui_agent"][@"unchanged"];', summary)
+        self.assertIn("[prefFlag isKindOfClass:[NSNumber class]]", summary)
+        self.assertIn("[procFlag isKindOfClass:[NSNumber class]]", summary)
+        self.assertIn("(prefSame && processSame)", summary)
+        self.assertIn("BOOL prefSame = [prefFlag boolValue];", summary)
+        self.assertIn("BOOL processSame = [procFlag boolValue];", summary)
+        self.assertNotIn("BOOL prefSame = YES;", summary)
+        self.assertNotIn("BOOL processSame = YES;", summary)
+        # 两个「不可用」分支必须是真实的 else if 条件，不能改成 else if (NO)
+        self.assertIn("} else if (previous != nil) {", summary)
+        self.assertIn("} else if (proof != nil) {", summary)
+        self.assertNotIn("else if (NO)", summary)
+        self.assertIn("只读自证：偏好与进程均未变化", summary)
+        self.assertIn("只读自证：采样不可用（部分快照失败）", summary)
+        self.assertIn('id changedFlag = previous[@"raw_dod0_changed"];', summary)
+        self.assertIn("[changedFlag isKindOfClass:[NSNumber class]]", summary)
+        self.assertIn("本次原始 DOD0 不可用，未进行变化比较。", summary)
+
+    def test_bilingual_keys_present(self):
+        keys = [
+            '"采集原始计量数据"',
+            '"采样失败：%@"',
+            '"原始 DOD0：%@"',
+            '"偏好 lastDOD0：%@"',
+            '"不可用"',
+            '"原始值与偏好不一致：偏好尚未接住新值。"',
+            '"复制 JSON"',
+            '"只读自证：偏好与进程均未变化"',
+            '"只读自证：采样不可用（部分快照失败）"',
+            '"本次原始 DOD0 不可用，未进行变化比较。"',
+        ]
+        for path in (STRINGS_EN, STRINGS_ZH):
+            text = path.read_text()
+            for key in keys:
+                self.assertIn(key, text)
