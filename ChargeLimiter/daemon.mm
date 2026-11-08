@@ -1396,14 +1396,18 @@ static NSDictionary* CLRawBatteryMeteringReport(void) {
                 entry[@"source_path"] = [NSString stringWithFormat:@"%@.%@", scope[@"path"], field];
                 fieldOut[scope[@"path"]] = entry;
             }
-            if (fieldOut.count == 0) {
-                fieldOut[@"status"] = @"missing";
+            // 先用实际命中的来源数计算 status/found_in，最后才写元数据键：
+            // 若先写 status，allKeys 会把元数据键一起算进去，found_in 恒含 "status"。
+            NSUInteger hits = fieldOut.count;
+            id foundIn = hits == 0 ? [NSNull null]
+                : (hits == 1 ? fieldOut.allKeys.firstObject : fieldOut.allKeys);
+            NSString* status = hits == 0 ? @"missing"
+                : (hits > 1 ? @"multi_source" : @"ok");
+            if (hits == 0) {
                 fieldOut[@"searched"] = @[@"(root)", @"BatteryData", @"BatteryFCCData"];
-            } else {
-                fieldOut[@"status"] = fieldOut.count > 1 ? @"multi_source" : @"ok";
-                fieldOut[@"found_in"] = fieldOut.count == 1
-                    ? fieldOut.allKeys.firstObject : fieldOut.allKeys;
             }
+            fieldOut[@"found_in"] = foundIn;
+            fieldOut[@"status"] = status;
             if (malformed.count > 0) {
                 fieldOut[@"read_failed_sources"] = malformed;
             }

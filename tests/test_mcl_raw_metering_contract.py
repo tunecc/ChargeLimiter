@@ -421,6 +421,13 @@ class MCLLearningFieldsContractTests(unittest.TestCase):
         self.assertIn('fieldOut[scope[@"path"]] = entry;', body)
         self.assertIn('@"multi_source"', body)
         self.assertIn('fieldOut[@"found_in"]', body)
+        # found_in 必须先用命中数算好、最后才写 status（否则 allKeys 会把 status 算进去）
+        found_at = body.index('fieldOut[@"found_in"] = foundIn;')
+        status_at = body.index('fieldOut[@"status"] = status;')
+        self.assertLess(found_at, status_at)
+        self.assertIn('NSUInteger hits = fieldOut.count;', body)
+        self.assertIn('fieldOut[scope[@"path"]] = entry;', body)
+        self.assertNotIn('hits = fieldOut.count + 1', body)
         loop_start = body.index('for (NSDictionary* scope in learningScopes) {')
         loop_end = body.index('if (malformed.count > 0)')
         self.assertNotIn('break;', body[loop_start:loop_end])
@@ -440,7 +447,8 @@ class MCLLearningFieldsContractTests(unittest.TestCase):
     def test_missing_reports_searched_scopes(self):
         body = self._report_body()
         self.assertIn('@"searched"', body)
-        self.assertIn('fieldOut[@"status"] = @"missing";', body)
+        self.assertIn('NSString* status = hits == 0 ? @"missing"', body)
+        self.assertIn('fieldOut[@"searched"] = @[@"(root)", @"BatteryData", @"BatteryFCCData"];', body)
 
     def test_learning_is_read_only(self):
         body = self._report_body()
@@ -471,6 +479,60 @@ class MCLLearningFieldsContractTests(unittest.TestCase):
             self.assertIn('"计量学习状态："', path.read_text())
 
 
+
+# 运行期 harness 模板：@LEARNING_BLOCK@ 会被替换成 daemon.mm 里的真实 learning 代码。
+HARNESS_TEMPLATE = r"""
+#import <Foundation/Foundation.h>
+
+static NSDictionary *CLRawMeteringField(NSString *field, id rawValue) {
+    if (rawValue == nil) {
+        return @{ @"status": @"missing" };
+    }
+    if ([field isEqualToString:@"DOD0"] && ![rawValue isKindOfClass:[NSArray class]]) {
+        return @{ @"status": @"type_mismatch", @"expected_type": @"array" };
+    }
+    return @{ @"status": @"ok", @"value": rawValue };
+}
+
+int main(void) {
+    @autoreleasepool {
+        NSMutableDictionary *properties = [NSMutableDictionary dictionary];
+        properties[@"BatteryData"] = @{ @"DOD0": @[@9338], @"PresentDOD": @[@60] };
+        if (![[[NSProcessInfo processInfo] environment][@"MISSING_KEY"] isEqualToString:@"1"]) {
+            properties[@"BatteryFCCData"] = @{ @"DOD0": @[@9338] };
+        }
+        @LEARNING_BLOCK@
+        if (![learning isKindOfClass:[NSDictionary class]]) {
+            fprintf(stderr, "learning missing\n");
+            return 9;
+        }
+        // found_in 不得包含元数据键
+        for (NSString *group in learning) {
+            for (NSString *field in learning[group]) {
+                NSDictionary *e = learning[group][field];
+                id fi = e[@"found_in"];
+                if ([fi isKindOfClass:[NSString class]]) {
+                    if ([fi isEqualToString:@"status"] || [fi isEqualToString:@"found_in"]) {
+                        fprintf(stderr, "found_in polluted: %s\n", [field UTF8String]);
+                        return 10;
+                    }
+                }
+                if ([fi isKindOfClass:[NSArray class]]) {
+                    for (NSString *p in fi) {
+                        if ([p isEqualToString:@"status"] || [p isEqualToString:@"found_in"]) {
+                            fprintf(stderr, "found_in polluted: %s\n", [field UTF8String]);
+                            return 11;
+                        }
+                    }
+                }
+            }
+        }
+        fprintf(stdout, "ok groups=%lu\n", (unsigned long)learning.count);
+    }
+    return 0;
+}
+"""
+
 class MCLLearningRuntimeTests(unittest.TestCase):
     """运行期验证：用 Objective-C 编译同段逻辑实跑，防止文本合约漏掉 nil 插入崩溃。
 
@@ -481,17 +543,31 @@ class MCLLearningRuntimeTests(unittest.TestCase):
 
     HARNESS = ROOT / "tests" / "harness_mcl_learning.mm"
 
+    def _extract_learning_block(self) -> str:
+        """从 daemon.mm 机械提取 learning 生产代码，而不是用复刻版。
+
+        Verifier 指出：复刻 harness 在 daemon 已坏时仍可能全绿，
+        因此这里直接拼接源文件里的原文，确保测的就是线上代码。
+        """
+        src = DAEMON_MM.read_text()
+        start = src.index("NSArray* learningGroups = @[")
+        end = src.index('report[@"learning"] = learning;')
+        return src[start:end]
+
     def _compile_and_run(self, missing_key: bool) -> int:
-        if not self.HARNESS.exists():
-            self.skipTest("harness source missing")
-        import shutil
         import subprocess as sp
-        sdk = "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
+        sdk = ("/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform"
+               "/Developer/SDKs/MacOSX.sdk")
         if not Path(sdk).exists():
             self.skipTest("macOS SDK unavailable")
-        binary = Path(tempfile.mkdtemp()) / "harness"
+        learning_block = self._extract_learning_block()
+        main_src = HARNESS_TEMPLATE.replace("@LEARNING_BLOCK@", learning_block)
+        work = Path(tempfile.mkdtemp())
+        src = work / "harness.mm"
+        src.write_text(main_src)
+        binary = work / "harness"
         cc = ["clang", "-x", "objective-c", "-framework", "Foundation",
-              "-isysroot", sdk, "-o", str(binary), str(self.HARNESS)]
+              "-isysroot", sdk, "-o", str(binary), str(src)]
         r = sp.run(cc, capture_output=True, text=True)
         if r.returncode != 0:
             self.fail(f"harness compile failed: {r.stderr[:400]}")
@@ -539,6 +615,8 @@ class MCLLearningUIContractTests(unittest.TestCase):
         # 状态标签整串来自 CLL，不允许出现裸字面量兜底
         self.assertNotIn('entry[@"status"] ?:', entry_text)
         self.assertNotIn('@"unknown"', entry_text)
+        # 任何分支都不得把原始 status 字符串直接返回给用户
+        self.assertNotIn("return status;", entry_text)
 
     def test_bilingual_group_keys(self):
         for path in (STRINGS_EN, STRINGS_ZH):
