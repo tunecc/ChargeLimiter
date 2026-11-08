@@ -1349,6 +1349,74 @@ static NSDictionary* CLRawBatteryMeteringReport(void) {
     }
     report[@"raw_sources"] = sources;
 
+    // 计量学习状态（mcl-metering-learning）：判断芯片处于什么学习阶段所需字段。
+    // 这些字段可能出现在根属性或 BatteryData/BatteryFCCData，按顺序探测并记录实际来源路径。
+    // 只导出原始值与类型，不猜标度、不猜位图含义。
+    NSArray* learningGroups = @[
+        @{ @"group": @"ocv", @"fields": @[@"OCV", @"OCVData", @"TimeSinceLastOCV",
+                                          @"LTOCVRestCounter", @"LTOCVRestCounterHsp"] },
+        @{ @"group": @"qmax", @"fields": @[@"QmaxUpdateDisqualified", @"QmaxDisqualificationReason",
+                                           @"QmaxUpdSuccessCount", @"QmaxUpdFailCount"] },
+        @{ @"group": @"ra", @"fields": @[@"RaUpdateDisqualified", @"ResistanceUpdatedDisabledCount"] },
+        @{ @"group": @"dod", @"fields": @[@"PresentDOD", @"DODatEOC", @"ShutDownPresentDOD"] },
+        @{ @"group": @"status", @"fields": @[@"StatusFlags", @"DriverStatusBits", @"OperationStatus"] },
+    ];
+    // 探测顺序：根属性 → BatteryData → BatteryFCCData；记录的是字段实际出现的位置。
+    // 子字典缺失时必须给空字典：字典字面量里插入 nil 会抛 NSInvalidArgumentException。
+    NSArray* learningScopes = @[
+        @{ @"path": @"(root)", @"dict": properties },
+        @{ @"path": @"BatteryData", @"dict": properties[@"BatteryData"] ?: @{} },
+        @{ @"path": @"BatteryFCCData", @"dict": properties[@"BatteryFCCData"] ?: @{} },
+    ];
+    NSMutableDictionary* learning = [NSMutableDictionary dictionary];
+    for (NSDictionary* groupDef in learningGroups) {
+        NSMutableDictionary* groupOut = [NSMutableDictionary dictionary];
+        for (NSString* field in groupDef[@"fields"]) {
+            NSMutableDictionary* fieldOut = [NSMutableDictionary dictionary];
+            NSMutableArray* malformed = [NSMutableArray array];
+            for (NSDictionary* scope in learningScopes) {
+                id container = scope[@"dict"];
+                if (container == nil) {
+                    // 来源整体不存在：不算读取失败，只是没有该来源。
+                    continue;
+                }
+                if (![container isKindOfClass:[NSDictionary class]]) {
+                    // 来源存在但类型不对：B3 要求显式标注，不当成缺失。
+                    [malformed addObject:[NSString stringWithFormat:@"%@:%@",
+                                          scope[@"path"],
+                                          NSStringFromClass([container class]) ?: @"unknown"]];
+                    continue;
+                }
+                id rawValue = ((NSDictionary*)container)[field];
+                if (rawValue == nil) {
+                    continue;
+                }
+                // B2：同一字段可能在多个来源出现，都记录，并标明哪些命中。
+                NSMutableDictionary* entry = [CLRawMeteringField(field, rawValue) mutableCopy];
+                entry[@"source_path"] = [NSString stringWithFormat:@"%@.%@", scope[@"path"], field];
+                fieldOut[scope[@"path"]] = entry;
+            }
+            // 先用实际命中的来源数计算 status/found_in，最后才写元数据键：
+            // 若先写 status，allKeys 会把元数据键一起算进去，found_in 恒含 "status"。
+            NSUInteger hits = fieldOut.count;
+            id foundIn = hits == 0 ? [NSNull null]
+                : (hits == 1 ? fieldOut.allKeys.firstObject : fieldOut.allKeys);
+            NSString* status = hits == 0 ? @"missing"
+                : (hits > 1 ? @"multi_source" : @"ok");
+            if (hits == 0) {
+                fieldOut[@"searched"] = @[@"(root)", @"BatteryData", @"BatteryFCCData"];
+            }
+            fieldOut[@"found_in"] = foundIn;
+            fieldOut[@"status"] = status;
+            if (malformed.count > 0) {
+                fieldOut[@"read_failed_sources"] = malformed;
+            }
+            groupOut[field] = fieldOut;
+        }
+        learning[groupDef[@"group"]] = groupOut;
+    }
+    report[@"learning"] = learning;
+
     NSDictionary* prefRaw = nil;
     NSDictionary* preferences = CLRawMeteringPreferenceSnapshot(&prefRaw);
     report[@"preferences"] = preferences;

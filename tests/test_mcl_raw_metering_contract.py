@@ -1,5 +1,7 @@
 from pathlib import Path
+import os
 import re
+import tempfile
 import unittest
 
 
@@ -370,4 +372,322 @@ class MCLRawMeteringContractTests(unittest.TestCase):
         for path in (STRINGS_EN, STRINGS_ZH):
             text = path.read_text()
             for key in keys:
+                self.assertIn(key, text)
+
+
+class MCLLearningFieldsContractTests(unittest.TestCase):
+    """mcl-metering-learning：扩展只读采样以覆盖计量学习状态字段组。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.daemon = DAEMON_MM.read_text()
+        cls.adv = ADV_SETTINGS_M.read_text()
+
+    def _report_body(self):
+        return strip_comments(function_body(
+            self.daemon, "static NSDictionary* CLRawBatteryMeteringReport(void) {"))
+
+    def test_learning_group_defined(self):
+        body = self._report_body()
+        for group in ("ocv", "qmax", "ra", "dod", "status"):
+            self.assertIn(f'@"group": @"{group}"', body)
+        self.assertIn('report[@"learning"]', body)
+
+    def test_learning_fields_whitelisted(self):
+        body = self._report_body()
+        for field in ("OCV", "OCVData", "TimeSinceLastOCV", "LTOCVRestCounter",
+                      "LTOCVRestCounterHsp", "QmaxUpdateDisqualified",
+                      "QmaxDisqualificationReason", "QmaxUpdSuccessCount", "QmaxUpdFailCount",
+                      "RaUpdateDisqualified", "ResistanceUpdatedDisabledCount",
+                      "PresentDOD", "DODatEOC", "ShutDownPresentDOD",
+                      "StatusFlags", "DriverStatusBits", "OperationStatus"):
+            self.assertIn(f'@"{field}"', body, field)
+
+    def test_source_path_recorded(self):
+        body = self._report_body()
+        self.assertIn('entry[@"source_path"]', body)
+        # 三处探测来源都必须存在（根属性最优先），且缺失的键必须安全降级
+        self.assertIn('@{ @"path": @"(root)", @"dict": properties }', body)
+        self.assertIn('@{ @"path": @"BatteryData", @"dict": properties[@"BatteryData"] ?: @{} }', body)
+        self.assertIn('@{ @"path": @"BatteryFCCData", @"dict": properties[@"BatteryFCCData"] ?: @{} }', body)
+        root_at = body.index('@"path": @"(root)"')
+        bd_at = body.index('@"path": @"BatteryData"')
+        fcc_at = body.index('@"path": @"BatteryFCCData"')
+        self.assertLess(root_at, bd_at)
+        self.assertLess(bd_at, fcc_at)
+
+    def test_multi_source_and_status(self):
+        body = self._report_body()
+        self.assertIn('fieldOut[scope[@"path"]] = entry;', body)
+        self.assertIn('@"multi_source"', body)
+        self.assertIn('fieldOut[@"found_in"]', body)
+        # found_in 必须先用命中数算好、最后才写 status（否则 allKeys 会把 status 算进去）
+        found_at = body.index('fieldOut[@"found_in"] = foundIn;')
+        status_at = body.index('fieldOut[@"status"] = status;')
+        self.assertLess(found_at, status_at)
+        self.assertIn('NSUInteger hits = fieldOut.count;', body)
+        self.assertIn('fieldOut[scope[@"path"]] = entry;', body)
+        self.assertNotIn('hits = fieldOut.count + 1', body)
+        loop_start = body.index('for (NSDictionary* scope in learningScopes) {')
+        loop_end = body.index('if (malformed.count > 0)')
+        self.assertNotIn('break;', body[loop_start:loop_end])
+
+    def test_malformed_source_reports_read_failed(self):
+        body = self._report_body()
+        self.assertIn("if (container == nil) {", body)
+        self.assertIn('if (![container isKindOfClass:[NSDictionary class]]) {', body)
+        self.assertIn('fieldOut[@"read_failed_sources"] = malformed;', body)
+        # malformed 必须真的被 append，否则声明了却不记录
+        self.assertIn("[malformed addObject:", body)
+        # 容器为 nil 只能是「没有该来源」，不能当读取失败
+        nil_branch = body[body.index("if (container == nil) {"):
+                        body.index('if (![container isKindOfClass:[NSDictionary class]]) {')]
+        self.assertNotIn("malformed", nil_branch)
+
+    def test_missing_reports_searched_scopes(self):
+        body = self._report_body()
+        self.assertIn('@"searched"', body)
+        self.assertIn('NSString* status = hits == 0 ? @"missing"', body)
+        self.assertIn('fieldOut[@"searched"] = @[@"(root)", @"BatteryData", @"BatteryFCCData"];', body)
+
+    def test_learning_is_read_only(self):
+        body = self._report_body()
+        start = body.index('NSArray* learningGroups')
+        end = body.index('report[@"learning"] = learning;')
+        block = body[start:end]
+        for forbidden in ("SetCFProperty", "CFPreferencesSet", "writeToFile", "spawn(",
+                          "kill(", "killall", "GasGaugeUpdate", "BatteryAuth",
+                          "IORegistryEntrySet", "restore"):
+            self.assertNotIn(forbidden, block, forbidden)
+
+    def test_ui_shows_learning_summary(self):
+        summary = strip_comments(function_body(
+            self.adv, "- (NSString *)rawMeteringSummaryMessage:(NSDictionary *)result {"))
+        self.assertIn("rawMeteringLearningSummary:", summary)
+        learn = strip_comments(function_body(
+            self.adv, "- (NSString *)rawMeteringLearningSummary:(NSDictionary *)learning {"))
+        self.assertIn('@"ocv"', learn)
+        self.assertIn('@"qmax"', learn)
+        self.assertIn('@"TimeSinceLastOCV"', learn)
+        self.assertIn('@"QmaxUpdateDisqualified"', learn)
+        self.assertIn('@"RaUpdateDisqualified"', learn)
+        self.assertIn('@"StatusFlags"', learn)
+        self.assertIn("计量学习状态：", learn)
+
+    def test_bilingual_learning_header(self):
+        for path in (STRINGS_EN, STRINGS_ZH):
+            self.assertIn('"计量学习状态："', path.read_text())
+
+
+
+# 运行期 harness 模板：@LEARNING_BLOCK@ 会被替换成 daemon.mm 里的真实 learning 代码。
+HARNESS_TEMPLATE = r"""
+#import <Foundation/Foundation.h>
+
+static NSDictionary *CLRawMeteringField(NSString *field, id rawValue) {
+    if (rawValue == nil) {
+        return @{ @"status": @"missing" };
+    }
+    if ([field isEqualToString:@"DOD0"] && ![rawValue isKindOfClass:[NSArray class]]) {
+        return @{ @"status": @"type_mismatch", @"expected_type": @"array" };
+    }
+    return @{ @"status": @"ok", @"value": rawValue };
+}
+
+// 语义断言：hits 必须是真实命中的来源数。
+// 若 hits 被改成 fieldOut.count +/- n，单来源字段会变成 multi_source、
+// 缺失字段会变成 ok，found_in 也会从字符串退化成数组。
+static int expectField(NSDictionary *learning, NSString *group, NSString *field,
+                       NSString *wantStatus, id wantFoundIn) {
+    NSDictionary *e = learning[group][field];
+    if (![e isKindOfClass:[NSDictionary class]]) {
+        fprintf(stderr, "field %s absent from learning\n", [field UTF8String]);
+        return 12;
+    }
+    NSString *gotStatus = e[@"status"];
+    if (![gotStatus isEqualToString:wantStatus]) {
+        fprintf(stderr, "%s status=%s want=%s\n", [field UTF8String],
+                [gotStatus UTF8String], [wantStatus UTF8String]);
+        return 13;
+    }
+    id gotFoundIn = e[@"found_in"];
+    if ([wantFoundIn isKindOfClass:[NSNull class]]) {
+        if (gotFoundIn != nil && ![gotFoundIn isKindOfClass:[NSNull class]]) {
+            fprintf(stderr, "%s found_in=%s want=null\n",
+                    [field UTF8String], [[gotFoundIn description] UTF8String]);
+            return 14;
+        }
+        return 0;
+    }
+    if ([wantFoundIn isKindOfClass:[NSString class]]) {
+        if (![gotFoundIn isKindOfClass:[NSString class]] || ![gotFoundIn isEqual:wantFoundIn]) {
+            fprintf(stderr, "%s found_in=%s want=%s\n", [field UTF8String],
+                    [[gotFoundIn description] UTF8String], [wantFoundIn UTF8String]);
+            return 15;
+        }
+        return 0;
+    }
+    if (![gotFoundIn isKindOfClass:[NSArray class]]) {
+        fprintf(stderr, "%s found_in=%s want=array\n",
+                [field UTF8String], [[gotFoundIn description] UTF8String]);
+        return 16;
+    }
+    NSSet *got = [NSSet setWithArray:gotFoundIn];
+    NSSet *want = [NSSet setWithArray:wantFoundIn];
+    if (got.count != [wantFoundIn count] || ![got isEqualToSet:want]) {
+        fprintf(stderr, "%s found_in=%s want=%s\n", [field UTF8String],
+                [[gotFoundIn description] UTF8String], [[wantFoundIn description] UTF8String]);
+        return 17;
+    }
+    return 0;
+}
+
+int main(void) {
+    @autoreleasepool {
+        BOOL missingKey = [[[NSProcessInfo processInfo] environment][@"MISSING_KEY"] isEqualToString:@"1"];
+        NSMutableDictionary *properties = [NSMutableDictionary dictionary];
+        properties[@"BatteryData"] = @{ @"DOD0": @[@9338], @"PresentDOD": @[@60], @"OCV": @[@4000] };
+        if (!missingKey) {
+            properties[@"BatteryFCCData"] = @{ @"DOD0": @[@9338], @"OCV": @[@4000] };
+        }
+        @LEARNING_BLOCK@
+        if (![learning isKindOfClass:[NSDictionary class]]) {
+            fprintf(stderr, "learning missing\n");
+            return 9;
+        }
+        // found_in 不得包含元数据键
+        for (NSString *group in learning) {
+            for (NSString *field in learning[group]) {
+                NSDictionary *e = learning[group][field];
+                id fi = e[@"found_in"];
+                if ([fi isKindOfClass:[NSString class]]) {
+                    if ([fi isEqualToString:@"status"] || [fi isEqualToString:@"found_in"]) {
+                        fprintf(stderr, "found_in polluted: %s\n", [field UTF8String]);
+                        return 10;
+                    }
+                }
+                if ([fi isKindOfClass:[NSArray class]]) {
+                    for (NSString *p in fi) {
+                        if ([p isEqualToString:@"status"] || [p isEqualToString:@"found_in"]) {
+                            fprintf(stderr, "found_in polluted: %s\n", [field UTF8String]);
+                            return 11;
+                        }
+                    }
+                }
+            }
+        }
+        // hits 语义：单来源/双来源/零来源的 status 与 found_in 必须准确
+        int rc = expectField(learning, @"dod", @"PresentDOD", @"ok", @"BatteryData");
+        if (rc == 0) rc = expectField(learning, @"ocv", @"OCV",
+                                      missingKey ? @"ok" : @"multi_source",
+                                      missingKey ? (id)@"BatteryData"
+                                                 : (id)@[@"BatteryData", @"BatteryFCCData"]);
+        if (rc == 0) rc = expectField(learning, @"dod", @"DODatEOC", @"missing", [NSNull null]);
+        if (rc == 0) {
+            // missing 字段必须带 searched 探测来源
+            NSArray *searched = learning[@"dod"][@"DODatEOC"][@"searched"];
+            if (![searched isKindOfClass:[NSArray class]] || searched.count != 3) {
+                fprintf(stderr, "searched missing or wrong count\n");
+                rc = 18;
+            }
+        }
+        if (rc != 0) {
+            return rc;
+        }
+        fprintf(stdout, "ok groups=%lu\n", (unsigned long)learning.count);
+    }
+    return 0;
+}
+"""
+
+class MCLLearningRuntimeTests(unittest.TestCase):
+    """运行期验证：用 Objective-C 编译同段逻辑实跑，防止文本合约漏掉 nil 插入崩溃。
+
+    Verifier 指出：旧 learningScopes 在字典字面量里直接取缺失的 BatteryFCCData，
+    会在目标设备（iPhone16,2/21B80 无该键）必现 NSInvalidArgumentException，
+    而 32 项文本合约当时全绿。这里用真实 ObjC 运行期复现同一路径。
+    """
+
+    HARNESS = ROOT / "tests" / "harness_mcl_learning.mm"
+
+    def _extract_learning_block(self) -> str:
+        """从 daemon.mm 机械提取 learning 生产代码，而不是用复刻版。
+
+        Verifier 指出：复刻 harness 在 daemon 已坏时仍可能全绿，
+        因此这里直接拼接源文件里的原文，确保测的就是线上代码。
+        """
+        src = DAEMON_MM.read_text()
+        start = src.index("NSArray* learningGroups = @[")
+        end = src.index('report[@"learning"] = learning;')
+        return src[start:end]
+
+    def _compile_and_run(self, missing_key: bool) -> int:
+        import subprocess as sp
+        sdk = ("/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform"
+               "/Developer/SDKs/MacOSX.sdk")
+        if not Path(sdk).exists():
+            self.skipTest("macOS SDK unavailable")
+        learning_block = self._extract_learning_block()
+        main_src = HARNESS_TEMPLATE.replace("@LEARNING_BLOCK@", learning_block)
+        work = Path(tempfile.mkdtemp())
+        src = work / "harness.mm"
+        src.write_text(main_src)
+        binary = work / "harness"
+        cc = ["clang", "-x", "objective-c", "-framework", "Foundation",
+              "-isysroot", sdk, "-o", str(binary), str(src)]
+        r = sp.run(cc, capture_output=True, text=True)
+        if r.returncode != 0:
+            self.fail(f"harness compile failed: {r.stderr[:400]}")
+        env = dict(os.environ, MISSING_KEY="1" if missing_key else "0")
+        return sp.run([str(binary)], capture_output=True, text=True, env=env).returncode
+
+    def test_missing_subdictionary_does_not_crash(self):
+        rc = self._compile_and_run(missing_key=True)
+        self.assertEqual(rc, 0, "missing sub-dictionary must not crash")
+
+    def test_all_present_still_works(self):
+        rc = self._compile_and_run(missing_key=False)
+        self.assertEqual(rc, 0)
+
+
+class MCLLearningUIContractTests(unittest.TestCase):
+    """A3：UI 必须显示来源、分组与可翻译状态标签。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.adv = ADV_SETTINGS_M.read_text()
+
+    def test_ui_reads_source_path(self):
+        summary = strip_comments(function_body(
+            self.adv, "- (NSString *)rawMeteringLearningSummary:(NSDictionary *)learning {"))
+        entry_text = strip_comments(function_body(
+            self.adv, "- (NSString *)rawMeteringLearningEntryText:(NSDictionary *)entry {"))
+        self.assertIn('source_path', entry_text)
+        self.assertIn('rawMeteringLearningEntryText:', summary)
+
+    def test_ui_shows_groups(self):
+        summary = strip_comments(function_body(
+            self.adv, "- (NSString *)rawMeteringLearningSummary:(NSDictionary *)learning {"))
+        for group in ("ocv", "qmax", "ra", "dod", "status"):
+            self.assertIn(f'@"{group}"', summary)
+        self.assertIn('groupTitles[group]', summary)
+        self.assertNotIn('@"ocv" == group', summary)
+
+    def test_ui_translates_status(self):
+        entry_text = strip_comments(function_body(
+            self.adv, "- (NSString *)rawMeteringLearningEntryText:(NSDictionary *)entry {"))
+        self.assertIn('CLL(@"未采集到")', entry_text)
+        self.assertIn('CLL(@"多来源")', entry_text)
+        self.assertIn('CLL(@"部分来源读取失败")', entry_text)
+        # 状态标签整串来自 CLL，不允许出现裸字面量兜底
+        self.assertNotIn('entry[@"status"] ?:', entry_text)
+        self.assertNotIn('@"unknown"', entry_text)
+        # 任何分支都不得把原始 status 字符串直接返回给用户
+        self.assertNotIn("return status;", entry_text)
+
+    def test_bilingual_group_keys(self):
+        for path in (STRINGS_EN, STRINGS_ZH):
+            text = path.read_text()
+            for key in ('"OCV 组"', '"QMax 合格组"', '"状态位组"', '"未采集到"',
+                        '"多来源"', '"部分来源读取失败"'):
                 self.assertIn(key, text)
