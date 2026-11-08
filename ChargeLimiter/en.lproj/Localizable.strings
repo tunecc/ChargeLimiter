@@ -584,6 +584,16 @@ Off: stop all control and restore the system state.";
 "原始值与偏好一致。" = "Raw value matches the preference.";
 "原始值与偏好不一致：偏好尚未接住新值。" = "Raw value differs from the preference: the preference has not picked up the new value.";
 "完整字段请复制 JSON 查看。" = "Copy the JSON to view all fields.";
+/* SMC read-only probe (mcl-smc-gauge-probe) */
+"SMC 通道：可用，命中 %lu/%lu 键" = "SMC channel: available, %lu/%lu keys hit";
+"SMC 通道不可用：%@" = "SMC channel unavailable: %@";
+"芯片 DOD0" = "chip DOD0";
+"合格点 DOD0" = "qualified-point DOD0";
+"PresentDOD" = "PresentDOD";
+"显示序" = "displayed order";
+"反转序" = "reversed order";
+"未命中" = "no hit";
+"未知原因" = "unknown reason";
 "复制 JSON" = "Copy JSON";
 "完成" = "Done";
 "请先采集原始计量数据。" = "Capture raw metering data first.";

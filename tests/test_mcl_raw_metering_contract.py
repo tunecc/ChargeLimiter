@@ -691,3 +691,211 @@ class MCLLearningUIContractTests(unittest.TestCase):
             for key in ('"OCV 组"', '"QMax 合格组"', '"状态位组"', '"未采集到"',
                         '"多来源"', '"部分来源读取失败"'):
                 self.assertIn(key, text)
+
+
+class MCLSMCContractTests(unittest.TestCase):
+    """mcl-smc-gauge-probe：SMC 只读探针文本合约。
+
+    静态取证结论（brief Decisions）：iOS 17.1 AppleSMC SMCC 外部方法表只有 3 项
+    （0=open / 1=close / 2=读键，StructIStructO 可变长），无 write-key、无键枚举
+    selector。合约锁住：只读 selector 集合、双字节序尝试、失败结构化语义、值截断。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.daemon = DAEMON_MM.read_text()
+        cls.probe_body = clean_body(
+            cls.daemon, "static NSDictionary* CLSMCProbe(void) {")
+        cls.read_key_body = clean_body(
+            cls.daemon, "static kern_return_t CLSMCReadKey(io_connect_t connect, const char keyBytes[4],\n                                  CLSMCParamStruct* outParams) {")
+
+    def test_read_key_uses_only_read_selector(self):
+        # 唯一的结构体调用必须是 selector 2（读键）；不得出现写路径
+        self.assertIn("kCLSMCSelectReadKey", self.read_key_body)
+        self.assertNotIn("WriteKey", self.daemon)
+        # 结构体调用只允许存在于 CLSMCReadKey 内（probe 体内出现即意味着绕过只读封装）
+        self.assertNotIn("IOConnectCallStructMethod", self.probe_body)
+
+    def test_open_and_close_paths_present(self):
+        self.assertIn("kCLSMCSelectOpen", self.probe_body)
+        self.assertIn("kCLSMCSelectClose", self.probe_body)
+        self.assertIn("IOServiceClose(", self.probe_body)
+        self.assertIn("IOObjectRelease(", self.probe_body)
+
+    def test_dual_byte_order_attempt(self):
+        # 每键两种 4 字节序都要尝试；字节序结论不得写死
+        self.assertIn("for (NSUInteger order = 0; order < 2 && status == nil; order++)",
+                      self.probe_body)
+        self.assertIn('order == 0 ? @"displayed" : @"reversed"', self.probe_body)
+        self.assertIn('byte_order_hit"] = orderHit ?: [NSNull null]', self.probe_body)
+
+    def test_failure_semantics_structured(self):
+        # 服务缺失 / open 被拒 / 全调用失败都必须 available=NO + reason，不得抛异常
+        self.assertIn('failure = @"service_not_found";', self.probe_body)
+        self.assertIn('io_service_open_failed_0x', self.probe_body)
+        self.assertIn('@"no_structured_response"', self.probe_body)
+        self.assertIn('out[@"available"] = @NO;', self.probe_body)
+        self.assertIn('out[@"available"] = @YES;', self.probe_body)
+        self.assertNotIn("@throw", self.probe_body)
+
+    def test_value_cap_and_truncation_flag(self):
+        # data 上限 32 字节；截断必须显式标注
+        self.assertIn("row[@\"value_truncated\"] = @(n > 32);", self.probe_body)
+        self.assertIn("if (n > 32) {", self.probe_body)
+        self.assertIn("n = 32;", self.probe_body)
+
+    def test_known_key_hints_annotated(self):
+        hints = clean_body(
+            self.daemon, "static NSDictionary<NSString*, NSString*>* CLSMCKeyHints(void) {")
+        self.assertIn('@"1DQB": @"chip_dod0"', hints)
+        self.assertIn('@"2DQB": @"dod0_at_qualified_qmax"', hints)
+        self.assertIn('@"u0QI": @"present_dod"', hints)
+
+    def test_param_struct_layout_locked(self):
+        self.assertIn("static_assert(sizeof(CLSMCParamStruct) == 88", self.daemon)
+
+    def test_report_carries_smc_section(self):
+        self.assertIn('report[@"smc"] = CLSMCProbe();', self.daemon)
+
+
+class MCLSMCRuntimeTests(unittest.TestCase):
+    """运行期验证：从 daemon.mm 机械提取 SMC 探针原文，在 macOS 上编译实跑。
+
+    macOS 同样有 AppleSMC 服务且 0/1/2 selector 语义一致——本测试会真实发起只读
+    SMC 访问；无论通道可用与否，探针都必须返回结构化结果且不崩溃。
+    """
+
+    PROBE_START = 'extern "C" kern_return_t IOServiceOpen'
+    PROBE_END = "static NSDictionary* CLRawBatteryMeteringReport(void) {"
+
+    def _extract_probe_block(self) -> str:
+        src = DAEMON_MM.read_text()
+        start = src.index(self.PROBE_START)
+        end = src.index(self.PROBE_END)
+        return src[start:end]
+
+    def _compile_and_run(self) -> int:
+        import subprocess as sp
+        sdk = ("/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform"
+               "/Developer/SDKs/MacOSX.sdk")
+        if not Path(sdk).exists():
+            self.skipTest("macOS SDK unavailable")
+        probe_block = self._extract_probe_block()
+        main_src = r"""
+#import <Foundation/Foundation.h>
+#import <IOKit/IOKitLib.h>
+
+@PROBE_BLOCK@
+
+int main(void) {
+    @autoreleasepool {
+        NSDictionary *smc = CLSMCProbe();
+        if (![smc isKindOfClass:[NSDictionary class]]) {
+            fprintf(stderr, "smc probe returned non-dict\n");
+            return 9;
+        }
+        NSNumber *available = smc[@"available"];
+        if (![available isKindOfClass:[NSNumber class]]) {
+            fprintf(stderr, "available must be NSNumber\n");
+            return 10;
+        }
+        NSArray *rows = smc[@"table_keys"];
+        if (![rows isKindOfClass:[NSArray class]]) {
+            fprintf(stderr, "table_keys must be NSArray\n");
+            return 11;
+        }
+        for (NSDictionary *row in rows) {
+            if (![row isKindOfClass:[NSDictionary class]]) {
+                return 12;
+            }
+            if (![row[@"key"] isKindOfClass:[NSString class]] ||
+                ![row[@"status"] isKindOfClass:[NSString class]]) {
+                return 13;
+            }
+            id hit = row[@"byte_order_hit"];
+            if (hit != nil && hit != [NSNull null] && ![hit isKindOfClass:[NSString class]]) {
+                return 14;
+            }
+            if ([row[@"status"] isEqualToString:@"ok"]) {
+                if (![row[@"value_hex"] isKindOfClass:[NSString class]] ||
+                    ![row[@"type"] isKindOfClass:[NSString class]] ||
+                    ![row[@"size"] isKindOfClass:[NSNumber class]]) {
+                    return 15;
+                }
+            }
+        }
+        if ([available boolValue]) {
+            if (![smc[@"key_hits"] isKindOfClass:[NSNumber class]] ||
+                ![smc[@"key_count_attempted"] isKindOfClass:[NSNumber class]]) {
+                return 16;
+            }
+            if (rows.count != [smc[@"key_count_attempted"] unsignedIntegerValue]) {
+                fprintf(stderr, "rows != key_count_attempted\n");
+                return 17;
+            }
+        } else {
+            if (![smc[@"reason"] isKindOfClass:[NSString class]]) {
+                fprintf(stderr, "unavailable probe must carry reason\n");
+                return 18;
+            }
+        }
+        fprintf(stdout, "ok available=%d rows=%lu\n", [available boolValue],
+                (unsigned long)rows.count);
+    }
+    return 0;
+}
+""".replace("@PROBE_BLOCK@", probe_block)
+        work = Path(tempfile.mkdtemp())
+        src = work / "harness_smc.mm"
+        src.write_text(main_src)
+        binary = work / "harness_smc"
+        cc = ["clang", "-x", "objective-c++", "-framework", "Foundation",
+              "-framework", "IOKit", "-isysroot", sdk, "-o", str(binary), str(src)]
+        r = sp.run(cc, capture_output=True, text=True)
+        if r.returncode != 0:
+            self.fail(f"harness compile failed: {r.stderr[:400]}")
+        return sp.run([str(binary)], capture_output=True, text=True).returncode
+
+    def test_probe_runs_and_returns_structure(self):
+        self.assertEqual(self._compile_and_run(), 0,
+                         "SMC probe must return structured result without crashing")
+
+
+class MCLSMCUIContractTests(unittest.TestCase):
+    """A3：UI 必须显示 SMC 通道结论与语义键，状态文案走 CLL，中英文成对。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.adv = ADV_SETTINGS_M.read_text()
+        cls.summary = strip_comments(function_body(
+            cls.adv, "- (NSString *)rawMeteringSMCSummary:(NSDictionary *)smc {"))
+
+    def test_summary_reads_available_and_reason(self):
+        self.assertIn('smc[@"available"]', self.summary)
+        self.assertIn('smc[@"reason"]', self.summary)
+        self.assertIn('CLL(@"SMC 通道不可用：%@")', self.summary)
+        self.assertIn('CLL(@"未知原因")', self.summary)
+
+    def test_summary_shows_hits_and_known_keys(self):
+        self.assertIn('smc[@"key_hits"]', self.summary)
+        self.assertIn('smc[@"key_count_attempted"]', self.summary)
+        self.assertIn('CLL(@"SMC 通道：可用，命中 %lu/%lu 键")', self.summary)
+        self.assertIn('CLL(@"芯片 DOD0")', self.summary)
+        self.assertIn('CLL(@"合格点 DOD0")', self.summary)
+        self.assertIn('CLL(@"PresentDOD")', self.summary)
+        # 未命中/命中序都走 CLL，不允许裸字面量兜底
+        self.assertIn('CLL(@"未命中")', self.summary)
+        self.assertIn('CLL(@"显示序")', self.summary)
+        self.assertIn('CLL(@"反转序")', self.summary)
+
+    def test_summary_only_expands_hinted_keys(self):
+        # 摘要只展开带语义标注的键，不把 68 行全量塞进弹窗
+        self.assertIn('objectForKey:@"semantic_hint"', self.summary)
+
+    def test_bilingual_smc_keys(self):
+        for path in (STRINGS_EN, STRINGS_ZH):
+            text = path.read_text()
+            for key in ('"SMC 通道：可用，命中 %lu/%lu 键"', '"SMC 通道不可用：%@"',
+                        '"芯片 DOD0"', '"合格点 DOD0"', '"PresentDOD"',
+                        '"显示序"', '"反转序"', '"未命中"', '"未知原因"'):
+                self.assertIn(key, text)

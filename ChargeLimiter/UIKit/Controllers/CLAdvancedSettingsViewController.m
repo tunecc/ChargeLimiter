@@ -2152,6 +2152,7 @@ static const NSInteger CLAdvAccChargeLPMTag = 405;
         [message appendFormat:@"%@\n", CLL(@"只读自证：采样不可用（部分快照失败）")];
     }
     [message appendString:[self rawMeteringLearningSummary:result[@"learning"]]];
+    [message appendString:[self rawMeteringSMCSummary:result[@"smc"]]];
     [message appendString:CLL(@"完整字段请复制 JSON 查看。")];
     return message;
 }
@@ -2243,6 +2244,52 @@ static const NSInteger CLAdvAccChargeLPMTag = 405;
                 [extra componentsJoinedByString:CLL(@"、")]];
     }
     return valueText;
+}
+
+// SMC 通道摘要（mcl-smc-gauge-probe）：可用结论 + 已知语义键值；完整键值在复制的 JSON 里。
+- (NSString *)rawMeteringSMCSummary:(NSDictionary *)smc {
+    if (![smc isKindOfClass:[NSDictionary class]]) {
+        return @"";
+    }
+    NSMutableString *out = [NSMutableString string];
+    if (![smc[@"available"] boolValue]) {
+        NSString *reason = [smc[@"reason"] isKindOfClass:[NSString class]] ? smc[@"reason"] : nil;
+        [out appendFormat:@"%@\n", [NSString stringWithFormat:CLL(@"SMC 通道不可用：%@"),
+                                  reason.length > 0 ? reason : CLL(@"未知原因")]];
+        return out;
+    }
+    NSDictionary *hints = @{
+        @"chip_dod0": CLL(@"芯片 DOD0"),
+        @"dod0_at_qualified_qmax": CLL(@"合格点 DOD0"),
+        @"present_dod": CLL(@"PresentDOD"),
+    };
+    NSUInteger hits = [smc[@"key_hits"] isKindOfClass:[NSNumber class]] ? [smc[@"key_hits"] unsignedIntegerValue] : 0;
+    NSUInteger attempted = [smc[@"key_count_attempted"] isKindOfClass:[NSNumber class]]
+        ? [smc[@"key_count_attempted"] unsignedIntegerValue] : 0;
+    [out appendFormat:@"%@\n", [NSString stringWithFormat:CLL(@"SMC 通道：可用，命中 %lu/%lu 键"),
+                              (unsigned long)hits, (unsigned long)attempted]];
+    // 摘要只展开带语义标注的键；其余命中键见复制 JSON。
+    for (NSDictionary *row in smc[@"table_keys"]) {
+        if (![row isKindOfClass:[NSDictionary class]]) {
+            continue;
+        }
+        NSString *hint = hints[[row objectForKey:@"semantic_hint"]];
+        if (![hint isKindOfClass:[NSString class]]) {
+            continue;
+        }
+        NSString *key = [row[@"key"] isKindOfClass:[NSString class]] ? row[@"key"] : @"";
+        NSString *order = [row[@"byte_order_hit"] isKindOfClass:[NSString class]]
+            ? [row[@"byte_order_hit"] isEqualToString:@"displayed"] ? CLL(@"显示序") : CLL(@"反转序")
+            : CLL(@"未命中");
+        NSString *valueText = [row[@"status"] isEqualToString:@"ok"]
+            ? [NSString stringWithFormat:@"%@", row[@"value_hex"]]
+            : CLL(@"未命中");
+        [out appendFormat:@"    %@=%@（%@）\n", key, valueText, hint];
+        if (![valueText isEqualToString:CLL(@"未命中")]) {
+            [out appendString:[NSString stringWithFormat:@"        %@\n", order]];
+        }
+    }
+    return out;
 }
 
 - (void)copyRawMeteringJSON {
