@@ -1362,32 +1362,50 @@ static NSDictionary* CLRawBatteryMeteringReport(void) {
         @{ @"group": @"status", @"fields": @[@"StatusFlags", @"DriverStatusBits", @"OperationStatus"] },
     ];
     // 探测顺序：根属性 → BatteryData → BatteryFCCData；记录的是字段实际出现的位置。
+    // 子字典缺失时必须给空字典：字典字面量里插入 nil 会抛 NSInvalidArgumentException。
     NSArray* learningScopes = @[
         @{ @"path": @"(root)", @"dict": properties },
-        @{ @"path": @"BatteryData", @"dict": properties[@"BatteryData"] },
-        @{ @"path": @"BatteryFCCData", @"dict": properties[@"BatteryFCCData"] },
+        @{ @"path": @"BatteryData", @"dict": properties[@"BatteryData"] ?: @{} },
+        @{ @"path": @"BatteryFCCData", @"dict": properties[@"BatteryFCCData"] ?: @{} },
     ];
     NSMutableDictionary* learning = [NSMutableDictionary dictionary];
     for (NSDictionary* groupDef in learningGroups) {
         NSMutableDictionary* groupOut = [NSMutableDictionary dictionary];
         for (NSString* field in groupDef[@"fields"]) {
-            NSMutableDictionary* fieldOut = nil;
+            NSMutableDictionary* fieldOut = [NSMutableDictionary dictionary];
+            NSMutableArray* malformed = [NSMutableArray array];
             for (NSDictionary* scope in learningScopes) {
                 id container = scope[@"dict"];
+                if (container == nil) {
+                    // 来源整体不存在：不算读取失败，只是没有该来源。
+                    continue;
+                }
                 if (![container isKindOfClass:[NSDictionary class]]) {
+                    // 来源存在但类型不对：B3 要求显式标注，不当成缺失。
+                    [malformed addObject:[NSString stringWithFormat:@"%@:%@",
+                                          scope[@"path"],
+                                          NSStringFromClass([container class]) ?: @"unknown"]];
                     continue;
                 }
                 id rawValue = ((NSDictionary*)container)[field];
                 if (rawValue == nil) {
                     continue;
                 }
-                fieldOut = [CLRawMeteringField(field, rawValue) mutableCopy];
-                fieldOut[@"source_path"] = [NSString stringWithFormat:@"%@.%@", scope[@"path"], field];
-                break;
+                // B2：同一字段可能在多个来源出现，都记录，并标明哪些命中。
+                NSMutableDictionary* entry = [CLRawMeteringField(field, rawValue) mutableCopy];
+                entry[@"source_path"] = [NSString stringWithFormat:@"%@.%@", scope[@"path"], field];
+                fieldOut[scope[@"path"]] = entry;
             }
-            if (fieldOut == nil) {
-                fieldOut = [@{ @"status": @"missing",
-                               @"searched": @[@"(root)", @"BatteryData", @"BatteryFCCData"] } mutableCopy];
+            if (fieldOut.count == 0) {
+                fieldOut[@"status"] = @"missing";
+                fieldOut[@"searched"] = @[@"(root)", @"BatteryData", @"BatteryFCCData"];
+            } else {
+                fieldOut[@"status"] = fieldOut.count > 1 ? @"multi_source" : @"ok";
+                fieldOut[@"found_in"] = fieldOut.count == 1
+                    ? fieldOut.allKeys.firstObject : fieldOut.allKeys;
+            }
+            if (malformed.count > 0) {
+                fieldOut[@"read_failed_sources"] = malformed;
             }
             groupOut[field] = fieldOut;
         }

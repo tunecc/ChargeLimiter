@@ -2156,40 +2156,93 @@ static const NSInteger CLAdvAccChargeLPMTag = 405;
     return message;
 }
 
-// 计量学习状态摘要：只显示实际读到的值，缺失项不伪造。
+// 计量学习状态摘要：按分组显示，标注来源与状态；缺失不伪造。
 - (NSString *)rawMeteringLearningSummary:(NSDictionary *)learning {
     if (![learning isKindOfClass:[NSDictionary class]]) {
         return @"";
     }
     NSArray<NSString *> *groups = @[@"ocv", @"qmax", @"ra", @"dod", @"status"];
-    NSArray<NSString *> *keyFields = @[
-        @"TimeSinceLastOCV", @"LTOCVRestCounter",
-        @"QmaxUpdateDisqualified", @"QmaxDisqualificationReason",
-        @"RaUpdateDisqualified", @"StatusFlags", @"DriverStatusBits",
-    ];
+    NSDictionary<NSString *, NSString *> *groupTitles = @{
+        @"ocv": CLL(@"OCV 组"),
+        @"qmax": CLL(@"QMax 合格组"),
+        @"ra": CLL(@"RA 组"),
+        @"dod": CLL(@"DOD 补充组"),
+        @"status": CLL(@"状态位组"),
+    };
+    // 每组只挑最关键的几个字段，其余在复制的 JSON 里。
+    NSDictionary<NSString *, NSArray<NSString *> *> *groupFields = @{
+        @"ocv": @[@"TimeSinceLastOCV", @"LTOCVRestCounter"],
+        @"qmax": @[@"QmaxUpdateDisqualified", @"QmaxDisqualificationReason"],
+        @"ra": @[@"RaUpdateDisqualified"],
+        @"dod": @[@"PresentDOD"],
+        @"status": @[@"StatusFlags", @"DriverStatusBits"],
+    };
     NSMutableString *out = [NSMutableString string];
-    BOOL headerAdded = NO;
     for (NSString *group in groups) {
         NSDictionary *entries = learning[group];
         if (![entries isKindOfClass:[NSDictionary class]]) {
             continue;
         }
-        for (NSString *field in keyFields) {
+        NSMutableArray *lines = [NSMutableArray array];
+        for (NSString *field in groupFields[group]) {
             NSDictionary *entry = entries[field];
             if (![entry isKindOfClass:[NSDictionary class]]) {
                 continue;
             }
-            if (!headerAdded) {
-                [out appendFormat:@"%@\n", CLL(@"计量学习状态：")];
-                headerAdded = YES;
-            }
-            NSString *valueText = [entry[@"status"] isEqualToString:@"ok"]
-                ? [self rawMeteringDOD0Text:entry[@"value"]]
-                : (entry[@"status"] ?: @"unknown");
-            [out appendFormat:@"  %@：%@\n", field, valueText];
+            [lines addObject:[NSString stringWithFormat:@"    %@：%@", field,
+                              [self rawMeteringLearningEntryText:entry]]];
+        }
+        if (lines.count == 0) {
+            continue;
+        }
+        [out appendFormat:@"%@\n", groupTitles[group]];
+        for (NSString *line in lines) {
+            [out appendFormat:@"%@\n", line];
         }
     }
+    if (out.length > 0) {
+        [out insertString:[NSString stringWithFormat:@"%@\n", CLL(@"计量学习状态：")] atIndex:0];
+    }
     return out;
+}
+
+// 单个学习字段的展示文本：值 + 来源；缺失/多来源/读取失败分别显示。
+- (NSString *)rawMeteringLearningEntryText:(NSDictionary *)entry {
+    NSString *status = entry[@"status"];
+    if ([status isEqualToString:@"missing"]) {
+        return CLL(@"未采集到");
+    }
+    // 值可能来自单一来源或多来源（按来源名嵌套）
+    NSMutableArray *parts = [NSMutableArray array];
+    for (NSString *key in entry.allKeys) {
+        if ([key isEqualToString:@"status"] || [key isEqualToString:@"found_in"]
+            || [key isEqualToString:@"searched"] || [key isEqualToString:@"read_failed_sources"]) {
+            continue;
+        }
+        NSDictionary *hit = entry[key];
+        if (![hit isKindOfClass:[NSDictionary class]]) {
+            continue;
+        }
+        NSString *path = hit[@"source_path"] ?: key;
+        [parts addObject:[NSString stringWithFormat:@"%@=%@",
+                          path, [self rawMeteringDOD0Text:hit[@"value"]]]];
+    }
+    NSString *valueText = parts.count > 0
+        ? [parts componentsJoinedByString:CLL(@"，")]
+        : CLL(@"未采集到");
+    NSMutableArray *extra = [NSMutableArray array];
+    if ([status isEqualToString:@"multi_source"]) {
+        [extra addObject:CLL(@"多来源")];
+    }
+    NSArray *failed = entry[@"read_failed_sources"];
+    if ([failed isKindOfClass:[NSArray class]] && failed.count > 0) {
+        [extra addObject:CLL(@"部分来源读取失败")];
+    }
+    if (extra.count > 0) {
+        return [NSString stringWithFormat:@"%@（%@）", valueText,
+                [extra componentsJoinedByString:CLL(@"、")]];
+    }
+    return valueText;
 }
 
 - (void)copyRawMeteringJSON {

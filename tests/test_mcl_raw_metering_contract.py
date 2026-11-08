@@ -1,5 +1,7 @@
 from pathlib import Path
+import os
 import re
+import tempfile
 import unittest
 
 
@@ -403,21 +405,42 @@ class MCLLearningFieldsContractTests(unittest.TestCase):
 
     def test_source_path_recorded(self):
         body = self._report_body()
-        self.assertIn('fieldOut[@"source_path"]', body)
-        # 三处探测来源都必须存在（根属性最优先）
+        self.assertIn('entry[@"source_path"]', body)
+        # 三处探测来源都必须存在（根属性最优先），且缺失的键必须安全降级
         self.assertIn('@{ @"path": @"(root)", @"dict": properties }', body)
-        self.assertIn('@{ @"path": @"BatteryData", @"dict": properties[@"BatteryData"] }', body)
-        self.assertIn('@{ @"path": @"BatteryFCCData", @"dict": properties[@"BatteryFCCData"] }', body)
+        self.assertIn('@{ @"path": @"BatteryData", @"dict": properties[@"BatteryData"] ?: @{} }', body)
+        self.assertIn('@{ @"path": @"BatteryFCCData", @"dict": properties[@"BatteryFCCData"] ?: @{} }', body)
         root_at = body.index('@"path": @"(root)"')
         bd_at = body.index('@"path": @"BatteryData"')
         fcc_at = body.index('@"path": @"BatteryFCCData"')
         self.assertLess(root_at, bd_at)
         self.assertLess(bd_at, fcc_at)
 
+    def test_multi_source_and_status(self):
+        body = self._report_body()
+        self.assertIn('fieldOut[scope[@"path"]] = entry;', body)
+        self.assertIn('@"multi_source"', body)
+        self.assertIn('fieldOut[@"found_in"]', body)
+        loop_start = body.index('for (NSDictionary* scope in learningScopes) {')
+        loop_end = body.index('if (malformed.count > 0)')
+        self.assertNotIn('break;', body[loop_start:loop_end])
+
+    def test_malformed_source_reports_read_failed(self):
+        body = self._report_body()
+        self.assertIn("if (container == nil) {", body)
+        self.assertIn('if (![container isKindOfClass:[NSDictionary class]]) {', body)
+        self.assertIn('fieldOut[@"read_failed_sources"] = malformed;', body)
+        # malformed 必须真的被 append，否则声明了却不记录
+        self.assertIn("[malformed addObject:", body)
+        # 容器为 nil 只能是「没有该来源」，不能当读取失败
+        nil_branch = body[body.index("if (container == nil) {"):
+                        body.index('if (![container isKindOfClass:[NSDictionary class]]) {')]
+        self.assertNotIn("malformed", nil_branch)
+
     def test_missing_reports_searched_scopes(self):
         body = self._report_body()
         self.assertIn('@"searched"', body)
-        self.assertIn('fieldOut = [@{ @"status": @"missing"', body)
+        self.assertIn('fieldOut[@"status"] = @"missing";', body)
 
     def test_learning_is_read_only(self):
         body = self._report_body()
@@ -446,3 +469,80 @@ class MCLLearningFieldsContractTests(unittest.TestCase):
     def test_bilingual_learning_header(self):
         for path in (STRINGS_EN, STRINGS_ZH):
             self.assertIn('"计量学习状态："', path.read_text())
+
+
+class MCLLearningRuntimeTests(unittest.TestCase):
+    """运行期验证：用 Objective-C 编译同段逻辑实跑，防止文本合约漏掉 nil 插入崩溃。
+
+    Verifier 指出：旧 learningScopes 在字典字面量里直接取缺失的 BatteryFCCData，
+    会在目标设备（iPhone16,2/21B80 无该键）必现 NSInvalidArgumentException，
+    而 32 项文本合约当时全绿。这里用真实 ObjC 运行期复现同一路径。
+    """
+
+    HARNESS = ROOT / "tests" / "harness_mcl_learning.mm"
+
+    def _compile_and_run(self, missing_key: bool) -> int:
+        if not self.HARNESS.exists():
+            self.skipTest("harness source missing")
+        import shutil
+        import subprocess as sp
+        sdk = "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
+        if not Path(sdk).exists():
+            self.skipTest("macOS SDK unavailable")
+        binary = Path(tempfile.mkdtemp()) / "harness"
+        cc = ["clang", "-x", "objective-c", "-framework", "Foundation",
+              "-isysroot", sdk, "-o", str(binary), str(self.HARNESS)]
+        r = sp.run(cc, capture_output=True, text=True)
+        if r.returncode != 0:
+            self.fail(f"harness compile failed: {r.stderr[:400]}")
+        env = dict(os.environ, MISSING_KEY="1" if missing_key else "0")
+        return sp.run([str(binary)], capture_output=True, text=True, env=env).returncode
+
+    def test_missing_subdictionary_does_not_crash(self):
+        rc = self._compile_and_run(missing_key=True)
+        self.assertEqual(rc, 0, "missing sub-dictionary must not crash")
+
+    def test_all_present_still_works(self):
+        rc = self._compile_and_run(missing_key=False)
+        self.assertEqual(rc, 0)
+
+
+class MCLLearningUIContractTests(unittest.TestCase):
+    """A3：UI 必须显示来源、分组与可翻译状态标签。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.adv = ADV_SETTINGS_M.read_text()
+
+    def test_ui_reads_source_path(self):
+        summary = strip_comments(function_body(
+            self.adv, "- (NSString *)rawMeteringLearningSummary:(NSDictionary *)learning {"))
+        entry_text = strip_comments(function_body(
+            self.adv, "- (NSString *)rawMeteringLearningEntryText:(NSDictionary *)entry {"))
+        self.assertIn('source_path', entry_text)
+        self.assertIn('rawMeteringLearningEntryText:', summary)
+
+    def test_ui_shows_groups(self):
+        summary = strip_comments(function_body(
+            self.adv, "- (NSString *)rawMeteringLearningSummary:(NSDictionary *)learning {"))
+        for group in ("ocv", "qmax", "ra", "dod", "status"):
+            self.assertIn(f'@"{group}"', summary)
+        self.assertIn('groupTitles[group]', summary)
+        self.assertNotIn('@"ocv" == group', summary)
+
+    def test_ui_translates_status(self):
+        entry_text = strip_comments(function_body(
+            self.adv, "- (NSString *)rawMeteringLearningEntryText:(NSDictionary *)entry {"))
+        self.assertIn('CLL(@"未采集到")', entry_text)
+        self.assertIn('CLL(@"多来源")', entry_text)
+        self.assertIn('CLL(@"部分来源读取失败")', entry_text)
+        # 状态标签整串来自 CLL，不允许出现裸字面量兜底
+        self.assertNotIn('entry[@"status"] ?:', entry_text)
+        self.assertNotIn('@"unknown"', entry_text)
+
+    def test_bilingual_group_keys(self):
+        for path in (STRINGS_EN, STRINGS_ZH):
+            text = path.read_text()
+            for key in ('"OCV 组"', '"QMax 合格组"', '"状态位组"', '"未采集到"',
+                        '"多来源"', '"部分来源读取失败"'):
+                self.assertIn(key, text)
