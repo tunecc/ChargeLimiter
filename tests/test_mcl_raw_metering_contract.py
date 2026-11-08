@@ -494,12 +494,61 @@ static NSDictionary *CLRawMeteringField(NSString *field, id rawValue) {
     return @{ @"status": @"ok", @"value": rawValue };
 }
 
+// 语义断言：hits 必须是真实命中的来源数。
+// 若 hits 被改成 fieldOut.count +/- n，单来源字段会变成 multi_source、
+// 缺失字段会变成 ok，found_in 也会从字符串退化成数组。
+static int expectField(NSDictionary *learning, NSString *group, NSString *field,
+                       NSString *wantStatus, id wantFoundIn) {
+    NSDictionary *e = learning[group][field];
+    if (![e isKindOfClass:[NSDictionary class]]) {
+        fprintf(stderr, "field %s absent from learning\n", [field UTF8String]);
+        return 12;
+    }
+    NSString *gotStatus = e[@"status"];
+    if (![gotStatus isEqualToString:wantStatus]) {
+        fprintf(stderr, "%s status=%s want=%s\n", [field UTF8String],
+                [gotStatus UTF8String], [wantStatus UTF8String]);
+        return 13;
+    }
+    id gotFoundIn = e[@"found_in"];
+    if ([wantFoundIn isKindOfClass:[NSNull class]]) {
+        if (gotFoundIn != nil && ![gotFoundIn isKindOfClass:[NSNull class]]) {
+            fprintf(stderr, "%s found_in=%s want=null\n",
+                    [field UTF8String], [[gotFoundIn description] UTF8String]);
+            return 14;
+        }
+        return 0;
+    }
+    if ([wantFoundIn isKindOfClass:[NSString class]]) {
+        if (![gotFoundIn isKindOfClass:[NSString class]] || ![gotFoundIn isEqual:wantFoundIn]) {
+            fprintf(stderr, "%s found_in=%s want=%s\n", [field UTF8String],
+                    [[gotFoundIn description] UTF8String], [wantFoundIn UTF8String]);
+            return 15;
+        }
+        return 0;
+    }
+    if (![gotFoundIn isKindOfClass:[NSArray class]]) {
+        fprintf(stderr, "%s found_in=%s want=array\n",
+                [field UTF8String], [[gotFoundIn description] UTF8String]);
+        return 16;
+    }
+    NSSet *got = [NSSet setWithArray:gotFoundIn];
+    NSSet *want = [NSSet setWithArray:wantFoundIn];
+    if (got.count != [wantFoundIn count] || ![got isEqualToSet:want]) {
+        fprintf(stderr, "%s found_in=%s want=%s\n", [field UTF8String],
+                [[gotFoundIn description] UTF8String], [[wantFoundIn description] UTF8String]);
+        return 17;
+    }
+    return 0;
+}
+
 int main(void) {
     @autoreleasepool {
+        BOOL missingKey = [[[NSProcessInfo processInfo] environment][@"MISSING_KEY"] isEqualToString:@"1"];
         NSMutableDictionary *properties = [NSMutableDictionary dictionary];
-        properties[@"BatteryData"] = @{ @"DOD0": @[@9338], @"PresentDOD": @[@60] };
-        if (![[[NSProcessInfo processInfo] environment][@"MISSING_KEY"] isEqualToString:@"1"]) {
-            properties[@"BatteryFCCData"] = @{ @"DOD0": @[@9338] };
+        properties[@"BatteryData"] = @{ @"DOD0": @[@9338], @"PresentDOD": @[@60], @"OCV": @[@4000] };
+        if (!missingKey) {
+            properties[@"BatteryFCCData"] = @{ @"DOD0": @[@9338], @"OCV": @[@4000] };
         }
         @LEARNING_BLOCK@
         if (![learning isKindOfClass:[NSDictionary class]]) {
@@ -526,6 +575,24 @@ int main(void) {
                     }
                 }
             }
+        }
+        // hits 语义：单来源/双来源/零来源的 status 与 found_in 必须准确
+        int rc = expectField(learning, @"dod", @"PresentDOD", @"ok", @"BatteryData");
+        if (rc == 0) rc = expectField(learning, @"ocv", @"OCV",
+                                      missingKey ? @"ok" : @"multi_source",
+                                      missingKey ? (id)@"BatteryData"
+                                                 : (id)@[@"BatteryData", @"BatteryFCCData"]);
+        if (rc == 0) rc = expectField(learning, @"dod", @"DODatEOC", @"missing", [NSNull null]);
+        if (rc == 0) {
+            // missing 字段必须带 searched 探测来源
+            NSArray *searched = learning[@"dod"][@"DODatEOC"][@"searched"];
+            if (![searched isKindOfClass:[NSArray class]] || searched.count != 3) {
+                fprintf(stderr, "searched missing or wrong count\n");
+                rc = 18;
+            }
+        }
+        if (rc != 0) {
+            return rc;
         }
         fprintf(stdout, "ok groups=%lu\n", (unsigned long)learning.count);
     }
