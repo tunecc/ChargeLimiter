@@ -1349,6 +1349,52 @@ static NSDictionary* CLRawBatteryMeteringReport(void) {
     }
     report[@"raw_sources"] = sources;
 
+    // 计量学习状态（mcl-metering-learning）：判断芯片处于什么学习阶段所需字段。
+    // 这些字段可能出现在根属性或 BatteryData/BatteryFCCData，按顺序探测并记录实际来源路径。
+    // 只导出原始值与类型，不猜标度、不猜位图含义。
+    NSArray* learningGroups = @[
+        @{ @"group": @"ocv", @"fields": @[@"OCV", @"OCVData", @"TimeSinceLastOCV",
+                                          @"LTOCVRestCounter", @"LTOCVRestCounterHsp"] },
+        @{ @"group": @"qmax", @"fields": @[@"QmaxUpdateDisqualified", @"QmaxDisqualificationReason",
+                                           @"QmaxUpdSuccessCount", @"QmaxUpdFailCount"] },
+        @{ @"group": @"ra", @"fields": @[@"RaUpdateDisqualified", @"ResistanceUpdatedDisabledCount"] },
+        @{ @"group": @"dod", @"fields": @[@"PresentDOD", @"DODatEOC", @"ShutDownPresentDOD"] },
+        @{ @"group": @"status", @"fields": @[@"StatusFlags", @"DriverStatusBits", @"OperationStatus"] },
+    ];
+    // 探测顺序：根属性 → BatteryData → BatteryFCCData；记录的是字段实际出现的位置。
+    NSArray* learningScopes = @[
+        @{ @"path": @"(root)", @"dict": properties },
+        @{ @"path": @"BatteryData", @"dict": properties[@"BatteryData"] },
+        @{ @"path": @"BatteryFCCData", @"dict": properties[@"BatteryFCCData"] },
+    ];
+    NSMutableDictionary* learning = [NSMutableDictionary dictionary];
+    for (NSDictionary* groupDef in learningGroups) {
+        NSMutableDictionary* groupOut = [NSMutableDictionary dictionary];
+        for (NSString* field in groupDef[@"fields"]) {
+            NSMutableDictionary* fieldOut = nil;
+            for (NSDictionary* scope in learningScopes) {
+                id container = scope[@"dict"];
+                if (![container isKindOfClass:[NSDictionary class]]) {
+                    continue;
+                }
+                id rawValue = ((NSDictionary*)container)[field];
+                if (rawValue == nil) {
+                    continue;
+                }
+                fieldOut = [CLRawMeteringField(field, rawValue) mutableCopy];
+                fieldOut[@"source_path"] = [NSString stringWithFormat:@"%@.%@", scope[@"path"], field];
+                break;
+            }
+            if (fieldOut == nil) {
+                fieldOut = [@{ @"status": @"missing",
+                               @"searched": @[@"(root)", @"BatteryData", @"BatteryFCCData"] } mutableCopy];
+            }
+            groupOut[field] = fieldOut;
+        }
+        learning[groupDef[@"group"]] = groupOut;
+    }
+    report[@"learning"] = learning;
+
     NSDictionary* prefRaw = nil;
     NSDictionary* preferences = CLRawMeteringPreferenceSnapshot(&prefRaw);
     report[@"preferences"] = preferences;

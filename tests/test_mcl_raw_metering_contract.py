@@ -371,3 +371,78 @@ class MCLRawMeteringContractTests(unittest.TestCase):
             text = path.read_text()
             for key in keys:
                 self.assertIn(key, text)
+
+
+class MCLLearningFieldsContractTests(unittest.TestCase):
+    """mcl-metering-learning：扩展只读采样以覆盖计量学习状态字段组。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.daemon = DAEMON_MM.read_text()
+        cls.adv = ADV_SETTINGS_M.read_text()
+
+    def _report_body(self):
+        return strip_comments(function_body(
+            self.daemon, "static NSDictionary* CLRawBatteryMeteringReport(void) {"))
+
+    def test_learning_group_defined(self):
+        body = self._report_body()
+        for group in ("ocv", "qmax", "ra", "dod", "status"):
+            self.assertIn(f'@"group": @"{group}"', body)
+        self.assertIn('report[@"learning"]', body)
+
+    def test_learning_fields_whitelisted(self):
+        body = self._report_body()
+        for field in ("OCV", "OCVData", "TimeSinceLastOCV", "LTOCVRestCounter",
+                      "LTOCVRestCounterHsp", "QmaxUpdateDisqualified",
+                      "QmaxDisqualificationReason", "QmaxUpdSuccessCount", "QmaxUpdFailCount",
+                      "RaUpdateDisqualified", "ResistanceUpdatedDisabledCount",
+                      "PresentDOD", "DODatEOC", "ShutDownPresentDOD",
+                      "StatusFlags", "DriverStatusBits", "OperationStatus"):
+            self.assertIn(f'@"{field}"', body, field)
+
+    def test_source_path_recorded(self):
+        body = self._report_body()
+        self.assertIn('fieldOut[@"source_path"]', body)
+        # 三处探测来源都必须存在（根属性最优先）
+        self.assertIn('@{ @"path": @"(root)", @"dict": properties }', body)
+        self.assertIn('@{ @"path": @"BatteryData", @"dict": properties[@"BatteryData"] }', body)
+        self.assertIn('@{ @"path": @"BatteryFCCData", @"dict": properties[@"BatteryFCCData"] }', body)
+        root_at = body.index('@"path": @"(root)"')
+        bd_at = body.index('@"path": @"BatteryData"')
+        fcc_at = body.index('@"path": @"BatteryFCCData"')
+        self.assertLess(root_at, bd_at)
+        self.assertLess(bd_at, fcc_at)
+
+    def test_missing_reports_searched_scopes(self):
+        body = self._report_body()
+        self.assertIn('@"searched"', body)
+        self.assertIn('fieldOut = [@{ @"status": @"missing"', body)
+
+    def test_learning_is_read_only(self):
+        body = self._report_body()
+        start = body.index('NSArray* learningGroups')
+        end = body.index('report[@"learning"] = learning;')
+        block = body[start:end]
+        for forbidden in ("SetCFProperty", "CFPreferencesSet", "writeToFile", "spawn(",
+                          "kill(", "killall", "GasGaugeUpdate", "BatteryAuth",
+                          "IORegistryEntrySet", "restore"):
+            self.assertNotIn(forbidden, block, forbidden)
+
+    def test_ui_shows_learning_summary(self):
+        summary = strip_comments(function_body(
+            self.adv, "- (NSString *)rawMeteringSummaryMessage:(NSDictionary *)result {"))
+        self.assertIn("rawMeteringLearningSummary:", summary)
+        learn = strip_comments(function_body(
+            self.adv, "- (NSString *)rawMeteringLearningSummary:(NSDictionary *)learning {"))
+        self.assertIn('@"ocv"', learn)
+        self.assertIn('@"qmax"', learn)
+        self.assertIn('@"TimeSinceLastOCV"', learn)
+        self.assertIn('@"QmaxUpdateDisqualified"', learn)
+        self.assertIn('@"RaUpdateDisqualified"', learn)
+        self.assertIn('@"StatusFlags"', learn)
+        self.assertIn("计量学习状态：", learn)
+
+    def test_bilingual_learning_header(self):
+        for path in (STRINGS_EN, STRINGS_ZH):
+            self.assertIn('"计量学习状态："', path.read_text())

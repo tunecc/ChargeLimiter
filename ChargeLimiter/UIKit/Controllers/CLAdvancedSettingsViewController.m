@@ -2151,8 +2151,45 @@ static const NSInteger CLAdvAccChargeLPMTag = 405;
     } else if (proof != nil) {
         [message appendFormat:@"%@\n", CLL(@"只读自证：采样不可用（部分快照失败）")];
     }
+    [message appendString:[self rawMeteringLearningSummary:result[@"learning"]]];
     [message appendString:CLL(@"完整字段请复制 JSON 查看。")];
     return message;
+}
+
+// 计量学习状态摘要：只显示实际读到的值，缺失项不伪造。
+- (NSString *)rawMeteringLearningSummary:(NSDictionary *)learning {
+    if (![learning isKindOfClass:[NSDictionary class]]) {
+        return @"";
+    }
+    NSArray<NSString *> *groups = @[@"ocv", @"qmax", @"ra", @"dod", @"status"];
+    NSArray<NSString *> *keyFields = @[
+        @"TimeSinceLastOCV", @"LTOCVRestCounter",
+        @"QmaxUpdateDisqualified", @"QmaxDisqualificationReason",
+        @"RaUpdateDisqualified", @"StatusFlags", @"DriverStatusBits",
+    ];
+    NSMutableString *out = [NSMutableString string];
+    BOOL headerAdded = NO;
+    for (NSString *group in groups) {
+        NSDictionary *entries = learning[group];
+        if (![entries isKindOfClass:[NSDictionary class]]) {
+            continue;
+        }
+        for (NSString *field in keyFields) {
+            NSDictionary *entry = entries[field];
+            if (![entry isKindOfClass:[NSDictionary class]]) {
+                continue;
+            }
+            if (!headerAdded) {
+                [out appendFormat:@"%@\n", CLL(@"计量学习状态：")];
+                headerAdded = YES;
+            }
+            NSString *valueText = [entry[@"status"] isEqualToString:@"ok"]
+                ? [self rawMeteringDOD0Text:entry[@"value"]]
+                : (entry[@"status"] ?: @"unknown");
+            [out appendFormat:@"  %@：%@\n", field, valueText];
+        }
+    }
+    return out;
 }
 
 - (void)copyRawMeteringJSON {
