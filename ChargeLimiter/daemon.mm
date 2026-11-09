@@ -1273,6 +1273,226 @@ static NSDictionary* CLRawMeteringPreferenceSnapshot(NSDictionary** outRawDict) 
     return out;
 }
 
+// ---- SMC 只读探针（mcl-smc-gauge-probe）-------------------------------------
+// 本机固件反编译（iOS 17.1 iPhone16,2 AppleSMC kext）：SMCC 用户客户端外部方法表
+// 只有 3 项（getTargetAndMethodForIndex 对 index>2 拒绝），两个标量方法 + 一个
+// kIOUCStructIStructO 可变长方法，对应经典布局 0=open / 1=close / 2=读键；
+// GetKeyInfo 命令实现证实 I/O 走 SMCParamStruct 布局（key 在偏移 4、key_info 输出
+// {size, type, attrs}）。无 write-key selector、无键枚举 selector（GetKeyCount/
+// GetKeyFromIndex 不存在于本表），因此不提供枚举，只做键表定向读取。
+// 键表取自 AppleSmartBatteryManagerEmbedded __const（brief 附全表与出处）；每键按
+// 显示序/反转序两种 4 字节序尝试，命中序随结果记录，不写死字节序结论。
+// 键表均为计量寄存器键，无序列号/认证材料类键；若未来扩充键表，须保持该约束。
+
+extern "C" kern_return_t IOServiceOpen(io_service_t service, task_t owningTask, uint32_t type,
+                                       io_connect_t* connect);
+extern "C" kern_return_t IOServiceClose(io_connect_t connect);
+extern "C" kern_return_t IOConnectCallScalarMethod(mach_port_t connection, uint32_t selector,
+                                                   const uint64_t* input, uint32_t inputCnt,
+                                                   uint64_t* output, uint32_t* outputCnt);
+extern "C" kern_return_t IOConnectCallStructMethod(mach_port_t connection, uint32_t selector,
+                                                   const void* inputStruct, size_t inputStructCnt,
+                                                   void* outputStruct, size_t* outputStructCnt);
+
+typedef struct {
+    uint8_t major, minor, build, reserved;
+    uint16_t release;
+} CLSMCVersion;
+
+typedef struct {
+    uint16_t version, length, cpuPLimit, gpuPLimit, memPLimit;
+} CLSMCPLimitData;
+
+typedef struct {
+    uint32_t dataSize;
+    uint32_t dataType;
+    uint8_t dataAttributes;
+} CLSMCKeyInfoData;
+
+typedef struct {
+    uint32_t keySize;
+    uint32_t key;
+    CLSMCVersion vers;
+    CLSMCPLimitData pLimitData;
+    CLSMCKeyInfoData keyInfo;
+    uint8_t result;
+    uint8_t status;
+    uint8_t events;
+    uint8_t reserved[16];
+    uint8_t data[32];
+} CLSMCParamStruct;
+// 布局自证：内核侧同字段自然对齐布局（keyInfo 尾填充到 12 字节）。探针只依赖
+// key/keyInfo/data 三个字段的偏移与内核侧一致，size 断言兜底整体漂移。
+static_assert(sizeof(CLSMCParamStruct) == 88, "SMCParamStruct layout drift");
+static_assert(__builtin_offsetof(CLSMCParamStruct, key) == 4, "key offset drift");
+static_assert(__builtin_offsetof(CLSMCParamStruct, keyInfo) == 24, "key_info offset drift");
+static_assert(__builtin_offsetof(CLSMCParamStruct, data) == 55, "data offset drift");
+
+static const uint32_t kCLSMCSelectOpen = 0;
+static const uint32_t kCLSMCSelectClose = 1;
+static const uint32_t kCLSMCSelectReadKey = 2;
+
+static NSArray<NSString*>* CLSMCDriverKeyTable(void) {
+    return @[@"1DQB", @"1DDB", @"V1CB", @"1R0B", @"W1RB", @"2XQB", @"2WMB", @"A2CB",
+             @"2DQB", @"2DDB", @"V2CB", @"2R0B", @"W2RB", @"3XQB", @"3WMB", @"A3CB",
+             @"3DQB", @"3DDB", @"V3CB", @"3R0B", @"W3RB", @"4XQB", @"4WMB", @"A4CB",
+             @"4DQB", @"4DDB", @"V4CB", @"4R0B", @"W4RB", @"CIUB", @"SPHC", @"u0QI",
+             @"B0GT", @"u0QV", @"u1QV", @"SFAW", @"RIAW", @"PRAW", @"RVAW", @"IRAW",
+             @"VRAW", @"FRAW", @"SPAW", @"SSAW", @"VA0B", @"CA0B", @"VI0B", @"V0GT",
+             @"VTAW", @"PTAW", @"BPAW", @"1GAW", @"2GAW", @"NVAW", @"SDAW", @"CNAW",
+             @"MCAW", @"DMAW", @"FHAW", @"COAW", @"AMAW", @"YPAW", @"EUFB", @"FUFB",
+             @"GUFB", @"HUFB", @"IUFB", @"JUFB"];
+}
+
+static NSDictionary<NSString*, NSString*>* CLSMCKeyHints(void) {
+    return @{ @"1DQB": @"chip_dod0",
+              @"2DQB": @"dod0_at_qualified_qmax",
+              @"u0QI": @"present_dod" };
+}
+
+// 单次读键：keyBytes 按内存序写入 key 字段；成功时 *outParams 承载 SMC 应答。
+static kern_return_t CLSMCReadKey(io_connect_t connect, const char keyBytes[4],
+                                  CLSMCParamStruct* outParams) {
+    CLSMCParamStruct in;
+    memset(&in, 0, sizeof(in));
+    memcpy(&in.key, keyBytes, 4);
+    CLSMCParamStruct out;
+    memset(&out, 0, sizeof(out));
+    size_t outSize = sizeof(out);
+    kern_return_t kr = IOConnectCallStructMethod(connect, kCLSMCSelectReadKey,
+                                                 &in, sizeof(in), &out, &outSize);
+    if (kr == KERN_SUCCESS) {
+        *outParams = out;
+    }
+    return kr;
+}
+
+static NSString* CLSMCTypeString(uint32_t dataType) {
+    char chars[5] = {
+        static_cast<char>(dataType >> 24), static_cast<char>(dataType >> 16),
+        static_cast<char>(dataType >> 8), static_cast<char>(dataType), '\0',
+    };
+    return [NSString stringWithUTF8String:chars] ?: [NSString stringWithFormat:@"0x%08x", dataType];
+}
+
+static NSDictionary* CLSMCProbe(void) {
+    NSMutableDictionary* out = [NSMutableDictionary dictionary];
+    NSMutableArray* rows = [NSMutableArray array];
+    out[@"table_keys"] = rows;
+    io_connect_t connect = 0;
+    NSString* failure = nil;
+    NSUInteger hits = 0;
+    NSUInteger notFound = 0;
+    NSUInteger structured = 0;  // 拿到 SMC 结果码（非调用级失败）的键数
+
+    do {
+        io_service_t svc = IOServiceGetMatchingService(kIOMasterPortDefault,
+                                                       IOServiceMatching("AppleSMC"));
+        if (!svc) {
+            failure = @"service_not_found";
+            break;
+        }
+        kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 0, &connect);
+        IOObjectRelease(svc);
+        if (kr != KERN_SUCCESS || !connect) {
+            failure = [NSString stringWithFormat:@"io_service_open_failed_0x%x", kr];
+            break;
+        }
+        // selector 0 = open（标量）；个别内核版本由 IOServiceOpen 隐式完成，
+        // 失败不立即判死，以读键结果为准。
+        uint64_t scalarOut[4] = {0, 0, 0, 0};
+        uint32_t scalarOutCnt = 4;
+        kern_return_t openKr = IOConnectCallScalarMethod(connect, kCLSMCSelectOpen,
+                                                         NULL, 0, scalarOut, &scalarOutCnt);
+        out[@"open_result"] = [NSString stringWithFormat:@"0x%x", openKr];
+
+        NSDictionary<NSString*, NSString*>* hints = CLSMCKeyHints();
+        for (NSString* display in CLSMCDriverKeyTable()) {
+            NSMutableDictionary* row = [NSMutableDictionary dictionary];
+            row[@"key"] = display;
+            NSString* hint = hints[display];
+            if (hint != nil) {
+                row[@"semantic_hint"] = hint;
+            }
+            char displayed[5] = {0, 0, 0, 0, 0};
+            if (![display isKindOfClass:[NSString class]] ||
+                ![display getCString:displayed maxLength:5 encoding:NSASCIIStringEncoding] ||
+                display.length != 4) {
+                row[@"status"] = @"invalid_key";
+                [rows addObject:row];
+                continue;
+            }
+            char reversed[4] = {displayed[3], displayed[2], displayed[1], displayed[0]};
+            NSString* orderHit = nil;
+            NSString* status = nil;
+            NSString* smcResultCode = nil;
+            for (NSUInteger order = 0; order < 2 && status == nil; order++) {
+                const char* bytes = order == 0 ? displayed : reversed;
+                CLSMCParamStruct params;
+                memset(&params, 0, sizeof(params));
+                kern_return_t readKr = CLSMCReadKey(connect, bytes, &params);
+                if (readKr != KERN_SUCCESS) {
+                    // 调用级失败（连接/selector 问题），第二序同样会失败；记录后交给
+                    // 可用性判定，继续读剩余键以便完整取证。
+                    status = @"error";
+                    smcResultCode = [NSString stringWithFormat:@"0x%x", readKr];
+                } else if (params.result == 0) {
+                    orderHit = order == 0 ? @"displayed" : @"reversed";
+                    status = @"ok";
+                    hits++;
+                    structured++;
+                    uint32_t n = params.keyInfo.dataSize;
+                    row[@"value_truncated"] = @(n > 32);
+                    if (n > 32) {
+                        n = 32;
+                    }
+                    NSMutableString* hex = [NSMutableString stringWithCapacity:n * 2];
+                    for (uint32_t i = 0; i < n; i++) {
+                        [hex appendFormat:@"%02x", params.data[i]];
+                    }
+                    row[@"value_hex"] = hex;
+                    row[@"type"] = CLSMCTypeString(params.keyInfo.dataType);
+                    row[@"size"] = @(params.keyInfo.dataSize);
+                } else {
+                    smcResultCode = [NSString stringWithFormat:@"0x%x", params.result];
+                }
+            }
+            if (status == nil) {
+                status = @"not_found";
+                notFound++;
+                structured++;
+            }
+            row[@"byte_order_hit"] = orderHit ?: [NSNull null];
+            row[@"status"] = status;
+            if (smcResultCode != nil && ![status isEqualToString:@"ok"]) {
+                row[@"error_code"] = smcResultCode;
+            }
+            [rows addObject:row];
+        }
+    } while (NO);
+
+    if (connect != 0) {
+        IOConnectCallScalarMethod(connect, kCLSMCSelectClose, NULL, 0, NULL, NULL);
+        IOServiceClose(connect);
+    }
+    if (failure != nil) {
+        out[@"available"] = @NO;
+        out[@"reason"] = failure;
+        return out;
+    }
+    // 可用性 = 通道本身有结构化应答；键表全 miss 不影响通道判定。
+    if (structured == 0) {
+        out[@"available"] = @NO;
+        out[@"reason"] = @"no_structured_response";
+        return out;
+    }
+    out[@"available"] = @YES;
+    out[@"key_hits"] = @(hits);
+    out[@"key_not_found"] = @(notFound);
+    out[@"key_count_attempted"] = @([CLSMCDriverKeyTable() count]);
+    return out;
+}
+
 static NSDictionary* CLRawBatteryMeteringReport(void) {
     NSDate* started = [NSDate date];
     NSMutableDictionary* report = [NSMutableDictionary dictionary];
@@ -1416,6 +1636,9 @@ static NSDictionary* CLRawBatteryMeteringReport(void) {
         learning[groupDef[@"group"]] = groupOut;
     }
     report[@"learning"] = learning;
+
+    // SMC 只读探针（mcl-smc-gauge-probe）：IORegistry 缺失的学习状态字段改走 SMC 通道取证。
+    report[@"smc"] = CLSMCProbe();
 
     NSDictionary* prefRaw = nil;
     NSDictionary* preferences = CLRawMeteringPreferenceSnapshot(&prefRaw);
