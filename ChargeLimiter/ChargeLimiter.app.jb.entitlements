@@ -32,6 +32,8 @@
 	<true/>
 	<key>com.apple.private.applesmartbattery-smcdatastream</key>
 	<true/>
+	<key>com.apple.private.applesmc.user-access</key>
+	<true/>
 	<key>com.apple.private.memorystatus</key>
 	<true/>
 	<key>com.apple.private.persona-mgmt</key>

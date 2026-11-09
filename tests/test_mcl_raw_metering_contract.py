@@ -899,3 +899,37 @@ class MCLSMCUIContractTests(unittest.TestCase):
                         '"芯片 DOD0"', '"合格点 DOD0"', '"PresentDOD"',
                         '"显示序"', '"反转序"', '"未命中"', '"未知原因"'):
                 self.assertIn(key, text)
+
+
+class MCLSMCEntitlementContractTests(unittest.TestCase):
+    """A4 真机取证教训：采样代码 daemon.mm 同时编进 App 与 daemon 两个 target，
+    App 进程才是 /system/bin 采样按钮的执行者。AppleSMC 的准入 entitlement 必须
+    同时出现在 App 与 daemon 的签名文件里，否则 open 返回 kIOReturnNotPrivileged
+    (0xe00002c2)，整条 SMC 通道不可用。"""
+
+    ENTITLEMENT = "com.apple.private.applesmc.user-access"
+    FILES = (
+        "ChargeLimiter/ChargeLimiter.entitlements",          # daemon
+        "ChargeLimiter/ChargeLimiter.app.entitlements",      # App（TrollStore / rootful）
+        "ChargeLimiter/ChargeLimiter.app.jb.entitlements",   # App（rootless / roothide）
+    )
+
+    def test_all_signing_files_grant_smc_access(self):
+        for rel in self.FILES:
+            with self.subTest(file=rel):
+                text = (ROOT / rel).read_text()
+                self.assertIn(f"<key>{self.ENTITLEMENT}</key>", text,
+                              f"{rel} 缺少 {self.ENTITLEMENT}：App/daemon 采样将返回 0xe00002c2")
+                # 必须是 <true/>，空值或 false 都不放行
+                self.assertRegex(text, f"<key>{self.ENTITLEMENT}</key>\\s*<true/>")
+
+    def test_roothide_merge_grants_smc_access(self):
+        # roothide 走 base + ldid -M 合并，合并文件也必须带
+        text = (ROOT / "scripts/roothide.entitlements").read_text()
+        self.assertIn(f"<key>{self.ENTITLEMENT}</key>", text)
+
+    def test_app_targets_compile_daemon_sources(self):
+        # 断言前提本身：daemon.mm 若不再进 App target，本合约需要重新设计
+        pbx = (ROOT / "ChargeLimiter.xcodeproj/project.pbxproj").read_text()
+        self.assertGreaterEqual(pbx.count("daemon.mm in Sources"), 2,
+                                "daemon.mm 应同时进入多个 target（含 App）")
