@@ -14,6 +14,7 @@
 #import <objc/runtime.h>
 
 extern NSDictionary *clRepairDaemonForApp_C(void);
+extern int spawnDaemonCLIVerbCapture_C(NSArray<NSString*>* verbArgs, NSString** stdOut); // utils.h：一次性 root CLI，stdout 捕获（mcl-override-key-repair）
 
 id getlocalKV_C(NSString* key);
 void setlocalKV_C(NSString* key, id val);
@@ -2016,6 +2017,37 @@ static const NSInteger CLAdvAccChargeLPMTag = 405;
     [self presentViewController:confirm animated:YES completion:nil];
 }
 
+- (void)runMCLRepairCLIVerbFallbackWithCompletion:(void (^)(NSDictionary *result, NSError *error))completion {
+    // [mcl-override-key-repair] 仅限流模式回退：daemon 不驻留，HTTP API 不可达——
+    // 经一次性 root CLI 动词（repair_mcl）执行同一覆盖键修复序列，stdout 回传 JSON。
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *stdOut = nil;
+        int rc = spawnDaemonCLIVerbCapture_C(@[@"repair_mcl"], &stdOut);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (rc != 0) {
+                NSError *err = [NSError errorWithDomain:@"CLRepairCLI" code:rc
+                                                userInfo:@{NSLocalizedDescriptionKey:
+                                                           [NSString stringWithFormat:@"repair_mcl CLI rc=%d", rc]}];
+                completion(nil, err);
+                return;
+            }
+            NSDictionary *parsed = nil;
+            if (stdOut.length > 0) {
+                NSData *data = [stdOut dataUsingEncoding:NSUTF8StringEncoding];
+                parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            }
+            if (![parsed isKindOfClass:[NSDictionary class]]) {
+                NSError *err = [NSError errorWithDomain:@"CLRepairCLI" code:-1
+                                                userInfo:@{NSLocalizedDescriptionKey:
+                                                           CLL(@"修复输出无法解析（CLI 无有效 JSON）")}];
+                completion(nil, err);
+                return;
+            }
+            completion(parsed[@"data"] ?: parsed, nil);
+        });
+    });
+}
+
 - (void)runMCLRepair {
     [self setMCLRepairButtonEnabled:NO];
     __weak typeof(self) weakSelf = self;
@@ -2026,7 +2058,22 @@ static const NSInteger CLAdvAccChargeLPMTag = 405;
             [self setMCLRepairButtonEnabled:YES];
             NSDictionary *result = (error == nil && [response isKindOfClass:[NSDictionary class]]) ? response[@"data"] : nil;
             if (![result isKindOfClass:[NSDictionary class]]) {
-                [self presentInfoAlertWithTitle:CLL(@"修复失败") message:CLL(@"无法连接守护进程")];
+                // [mcl-override-key-repair] 仅限流模式 daemon 不驻留：HTTP 失败自动回退
+                // 到一次性 CLI 动词（同一覆盖键修复实现），不再直接报“无法连接”。
+                __weak typeof(self) weakSelf = self;
+                [self runMCLRepairCLIVerbFallbackWithCompletion:^(NSDictionary *cliResult, NSError *cliError) {
+                    __strong typeof(self) self = weakSelf;
+                    if (!self) return;
+                    [self setMCLRepairButtonEnabled:YES];
+                    if (![cliResult isKindOfClass:[NSDictionary class]]) {
+                        [self presentInfoAlertWithTitle:CLL(@"修复失败") message:CLL(@"无法连接守护进程")];
+                        return;
+                    }
+                    self.lastMCLRepairResult = cliResult;
+                    [self presentInfoAlertWithTitle:CLL(@"强制修复 80% 限制")
+                                            message:[self mclRepairResultMessage:cliResult]];
+                    [self refreshMCLDiagnostics];
+                }];
                 return;
             }
             self.lastMCLRepairResult = result;   // 供复制导出附 last_repair（v1.17.1 回灌）

@@ -90,6 +90,7 @@ void setLimitOnlySession(BOOL enabled, NSString* chargeMode, NSString* idleMode,
 void clearLimitOnlySessionKeys(void);       // 清会话键并把 thermal 镜像归零 + 通知
 BOOL isCLPowerConnected(void);              // AppleSmartBattery 插电判定（ExternalChargeCapable 优先）
 int spawnDaemonCLIVerb_C(NSArray<NSString*>* verbArgs); // App 侧阻塞式 spawn daemon CLI 动词
+int spawnDaemonCLIVerbCapture_C(NSArray<NSString*>* verbArgs, NSString** stdOut); // 带 stdout 捕获变体（mcl-override-key-repair：repair_mcl 回传 JSON）
 // 内核态通道只读辅助（fix-thermal-limit-live-loop）：App（mobile）与 daemon 共用。
 BOOL CLThermalReadApplyChannel(uint64_t *mode);                  // 档位通道：0=off/1-4 档位
 // 会话通道：enabled(bit0)|充电时档位(bit8-15)|平时档位(bit16-23)。两个档位出参均可为 NULL。

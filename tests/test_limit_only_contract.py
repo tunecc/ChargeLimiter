@@ -389,9 +389,13 @@ class UtilsSessionContractTests(unittest.TestCase):
         self.assertIn("removeObjectForKey:", body)
 
     def test_blocking_spawn_helper(self):
+        # [mcl-override-key-repair] spawnDaemonCLIVerb_C 现为薄封装转发到带 stdout
+        # 捕获的变体；阻塞语义（无 SPAWN_FLAG_NOWAIT）锁定在两个函数体内。
         body = function_body(self.utils, "int spawnDaemonCLIVerb_C(NSArray<NSString*>* verbArgs) {")
-        self.assertIn("spawn(argv", body)
-        self.assertNotIn("SPAWN_FLAG_NOWAIT", body)  # 阻塞式等待动词退出
+        self.assertIn("spawnDaemonCLIVerbCapture_C(verbArgs", body)
+        capture = function_body(self.utils, "int spawnDaemonCLIVerbCapture_C(NSArray<NSString*>* verbArgs, NSString** stdOut) {")
+        self.assertIn("spawn(argv", capture)
+        self.assertNotIn("SPAWN_FLAG_NOWAIT", capture)  # 阻塞式等待动词退出
 
 
 class AppContractTests(unittest.TestCase):

@@ -3882,6 +3882,15 @@ BOOL isCLPowerConnected() {
 // App 侧：阻塞式 spawn daemon CLI 动词（一次性 root 进程，写偏好即退）。
 // 返回 spawn rc；动词执行结果经 stdout/退出码外播，App 侧用 thermalState 探针验证生效。
 int spawnDaemonCLIVerb_C(NSArray<NSString*>* verbArgs) {
+    NSString* stdOut = nil;
+    int rc = spawnDaemonCLIVerbCapture_C(verbArgs, &stdOut);
+    return rc;
+}
+
+// [mcl-override-key-repair] 带 stdout 捕获的变体：repair_mcl 等动词回传 JSON 结果。
+// spawnFlags/setuid 口径与 spawnDaemonCLIVerb_C 完全一致（roothide 不用 root persona，
+// daemon 二进制 setuid 提权）。
+int spawnDaemonCLIVerbCapture_C(NSArray<NSString*>* verbArgs, NSString** stdOut) {
     NSString* daemonPath = CLDaemonPathForApp();
     if (daemonPath.length == 0 || ![[NSFileManager defaultManager] fileExistsAtPath:daemonPath]) {
         NSLog2(@"[CL] spawnDaemonCLIVerb daemon missing: %@", daemonPath);
@@ -3894,7 +3903,7 @@ int spawnDaemonCLIVerb_C(NSArray<NSString*>* verbArgs) {
     int jbType = getJBType();
     // relaxin/roothide 与 restartDaemonForApp_C 同口径：不用 root persona，daemon setuid 提权。
     int spawnFlags = (jbType != JBTYPE_TROLLSTORE && jbType != JBTYPE_ROOTHIDE) ? SPAWN_FLAG_ROOT : 0;
-    int rc = spawn(argv, nil, nil, nil, spawnFlags, nil); // 无 NOWAIT = 阻塞等待动词退出
+    int rc = spawn(argv, stdOut, nil, nil, spawnFlags, nil); // 无 NOWAIT = 阻塞等待动词退出
     NSLog2(@"[CL] spawnDaemonCLIVerb rc=%d jbType=%d argv=%@", rc, jbType, argv);
     return rc;
 }

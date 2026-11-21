@@ -7210,6 +7210,20 @@ int main(int argc, char** argv) { // daemon_main
                 NSDictionary* result = performFullSmartChargeRestore(@"cli_restore");
                 NSLog(@"restore result: %@", result);
                 return 0;
+            } else if (0 == strcmp(argv[argIndex], "repair_mcl")) {
+                // [mcl-override-key-repair] CLI 修复入口（mcl-override-key-repair A1）：
+                // 仅限流模式下 daemon 不驻留，App 经 spawnDaemonCLIVerb 走一次性 root
+                // 进程执行覆盖键修复序列并回传 JSON——与 HTTP 路径同一实现。
+                NSDictionary* result = performMCLLimitRepairInner();
+                NSData* jd = [NSJSONSerialization dataWithJSONObject:result
+                                                             options:NSJSONWritingPrettyPrinted
+                                                               error:nil];
+                if (jd) {
+                    printf("%.*s\n", (int)jd.length, (const char*)jd.bytes);
+                } else {
+                    printf("{\"supported\":true,\"action\":\"repair\",\"success\":false,\"error\":\"json_serialize_failed\"}\n");
+                }
+                return 0;
             } else if (0 == strcmp(argv[argIndex], "cleanup_data_container")) {
                 return cleanupAppDataContainer_C();
             } else if (0 == strcmp(argv[argIndex], "watch_bat_info")) {
