@@ -3068,11 +3068,221 @@ static NSDictionary* MCLMitigationGateEvidence(void) {
     return ev;
 }
 
+/* ---------------- 中和门覆盖键（mcl-override-key-repair） ----------------
+ * PowerUI 内部测试钩子（固件逆向 + 真机双重定案，2026-11-21）：
+ *  - PowerUIBatteryMitigationManager initWithDefaultsDomain:（0x20234f858）经
+ *    numberForPreferenceKey:inDomain: 从偏好域读取 daysSinceQmaxUpdate（天）与
+ *    hoursSinceDOD0Update（小时）；
+ *  - additionalWaitTimeWithProperties:（0x202350e24）中非 0 时以该值覆盖 DOD0/QMax
+ *    年龄计算（decisionSignalID 置 -1 标记测试覆盖激活），中和门（DOD0 ≥3 天 /
+ *    QMax ≥14 天 → 99999 → engage 选 101 不限充）永不触发。
+ * 写入身份必须为 mobile（poweruiagent 同用户经 cfprefsd；root 身份写会落 /var/root
+ * 域读不到）。两域都写：topoffprotection 为 MCL 六键实测域；powerui.smartcharging
+ * 为 initWithDefaultsDomain 传入候选域之一，覆盖静态反编译下 init 实际读取域的不确定性。
+ * 真实 lastDOD0/lastDOD0Update 不被触碰——诊断数据不污染是本机制的设计目标。
+ * 值固定 int 1（=1 小时 / 1 天）；0 在固件里语义为「未启用覆盖」，不可用。 */
+
+static NSArray<NSString*>* CLMCLGateOverrideDomains(void) {
+    return @[@"com.apple.smartcharging.topoffprotection",
+             @"com.apple.powerui.smartcharging"];
+}
+
+static NSArray<NSString*>* CLMCLGateOverrideKeys(void) {
+    return @[@"hoursSinceDOD0Update", @"daysSinceQmaxUpdate"];
+}
+
+// su / defaults 可执行文件探测（与 CLMCLNeutralizeGateClear 同一候选集；rootless
+// 的 /var/jb、roothide 的 .jbroot-、rootful 直通）。任一缺失返回 NO 并记录。
+static BOOL CLMCLOverrideExecPaths(NSString** suOut, NSString** defOut, NSMutableDictionary* detail) {
+    NSString* jbRoot = CLDaemonJbRootPath();
+    NSMutableArray* suCandidates = [NSMutableArray arrayWithObjects:
+        @"/var/jb/usr/bin/su", @"/usr/bin/su", nil];
+    if (jbRoot.length > 0) {
+        [suCandidates addObject:[jbRoot stringByAppendingPathComponent:@"usr/bin/su"]];
+    }
+    NSString* suPath = nil;
+    for (NSString* candidate in suCandidates) {
+        if ([[NSFileManager defaultManager] isExecutableFileAtPath:candidate]) {
+            suPath = candidate;
+            break;
+        }
+    }
+    if (suPath == nil) {
+        detail[@"su"] = @"not_found";
+        return NO;
+    }
+    NSMutableArray* defCandidates = [NSMutableArray arrayWithObjects:
+        @"/var/jb/usr/bin/defaults", @"/usr/bin/defaults", @"/bin/defaults", nil];
+    if (jbRoot.length > 0) {
+        [defCandidates addObject:[jbRoot stringByAppendingPathComponent:@"usr/bin/defaults"]];
+    }
+    NSString* defPath = nil;
+    for (NSString* candidate in defCandidates) {
+        if ([[NSFileManager defaultManager] isExecutableFileAtPath:candidate]) {
+            defPath = candidate;
+            break;
+        }
+    }
+    if (defPath == nil) {
+        detail[@"defaults"] = @"not_found";
+        return NO;
+    }
+    if (suOut) *suOut = suPath;
+    if (defOut) *defOut = defPath;
+    return YES;
+}
+
+// 以 mobile 身份经 cfprefsd 读取覆盖键；返回 @(1)/@(0)/nil（nil = 读失败）。
+static NSNumber* CLMCLGateOverrideReadKey(NSString* suPath, NSString* defPath,
+                                          NSString* domain, NSString* key) {
+    NSString* cmd = [NSString stringWithFormat:@"%@ read %@ %@", defPath, domain, key];
+    NSString* out = nil;
+    int rc = spawn(@[suPath, @"mobile", @"-c", cmd], &out, nil, nil, 0, nil);
+    if (rc != 0 || out.length == 0) {
+        return nil;
+    }
+    NSString* trimmed = [out stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if ([trimmed isEqualToString:@"1"]) {
+        return @1;
+    }
+    return @0;
+}
+
+// 写入两域四键（mobile 身份）+ 逐键回读验证 + 重启 PowerUIAgent。
+// 返回 NO 仅当任一写入/回读/重启失败；detail 记录每步 rc 与回读值。
+static BOOL CLMCLWriteGateOverrideKeys(NSMutableDictionary* detail) {
+    NSString* suPath = nil;
+    NSString* defPath = nil;
+    if (!CLMCLOverrideExecPaths(&suPath, &defPath, detail)) {
+        return NO;
+    }
+    detail[@"written"] = [NSMutableDictionary dictionary];
+    detail[@"readback"] = [NSMutableDictionary dictionary];
+    BOOL allOk = YES;
+    for (NSString* domain in CLMCLGateOverrideDomains()) {
+        for (NSString* key in CLMCLGateOverrideKeys()) {
+            NSString* writeCmd = [NSString stringWithFormat:@"%@ write %@ %@ -int 1", defPath, domain, key];
+            NSString* writeOut = nil;
+            int wrc = spawn(@[suPath, @"mobile", @"-c", writeCmd], &writeOut, nil, nil, 0, nil);
+            NSNumber* back = CLMCLGateOverrideReadKey(suPath, defPath, domain, key);
+            BOOL ok = (wrc == 0 && back != nil && back.unsignedIntegerValue == 1);
+            detail[@"written"][(NSString*)[NSString stringWithFormat:@"%@.%@", domain, key]] = @(wrc);
+            detail[@"readback"][(NSString*)[NSString stringWithFormat:@"%@.%@", domain, key]] = back ?: @"read_failed";
+            if (!ok) {
+                allOk = NO;
+            }
+        }
+    }
+    detail[@"keys_ok"] = @(allOk);
+    if (!allOk) {
+        return NO;
+    }
+    // 重启 PowerUIAgent：覆盖键在管理器 init 时读入（initWithDefaultsDomain），
+    // 运行中的管理器不会感知新增键——必须重启一次。launchd 立即拉回。
+    int krc = 127;
+    NSMutableArray* killCandidates = [NSMutableArray arrayWithObjects:
+        @"/usr/bin/killall", @"/bin/killall",
+        @"/var/jb/usr/bin/killall", @"/var/jb/bin/killall", nil];
+    NSString* jbRoot = CLDaemonJbRootPath();
+    if (jbRoot.length > 0) {
+        [killCandidates addObject:[jbRoot stringByAppendingPathComponent:@"usr/bin/killall"]];
+    }
+    for (NSString* candidate in killCandidates) {
+        if ([[NSFileManager defaultManager] isExecutableFileAtPath:candidate]) {
+            krc = spawn(@[candidate, @"PowerUIAgent"], nil, nil, nil, 0, nil);
+            if (krc == 0) {
+                break;
+            }
+        }
+    }
+    detail[@"agent_restart_rc"] = @(krc);
+    // 等待 launchd 拉回并完成 init（覆盖键此时才真正进入管理器内存）。
+    if (krc == 0) {
+        sleep(6);
+    }
+    return (krc == 0);
+}
+
+// 删除两域四键并验证缺失（卸载/还原路径：还原官方行为，撤销覆盖）。
+static BOOL CLMCLRemoveGateOverrideKeys(NSMutableDictionary* detail) {
+    NSString* suPath = nil;
+    NSString* defPath = nil;
+    if (!CLMCLOverrideExecPaths(&suPath, &defPath, detail)) {
+        return NO;
+    }
+    BOOL allOk = YES;
+    for (NSString* domain in CLMCLGateOverrideDomains()) {
+        for (NSString* key in CLMCLGateOverrideKeys()) {
+            NSString* delCmd = [NSString stringWithFormat:@"%@ delete %@ %@", defPath, domain, key];
+            NSString* delOut = nil;
+            int drc = spawn(@[suPath, @"mobile", @"-c", delCmd], &delOut, nil, nil, 0, nil);
+            // delete 对不存在的键也返回成功；以回读 nil（键缺失）为最终判据。
+            NSNumber* back = CLMCLGateOverrideReadKey(suPath, defPath, domain, key);
+            BOOL gone = (back == nil);
+            detail[[NSString stringWithFormat:@"deleted.%@.%@", domain, key]] = @(drc);
+            detail[[NSString stringWithFormat:@"absent.%@.%@", domain, key]] = @(gone);
+            if (!gone) {
+                allOk = NO;
+            }
+        }
+    }
+    return allOk;
+}
+
+// 维持器用轻量存在性检查：只探主域（topoffprotection）两键，一次 su spawn 读全域。
+// 返回 YES = 两键均在且为 1；NO = 任一缺失/读取失败（调用方决定是否补写）。
+static BOOL CLMCLGateOverrideKeysPresent(void) {
+    NSString* suPath = nil;
+    NSString* defPath = nil;
+    NSMutableDictionary* probeDetail = [NSMutableDictionary dictionary];
+    if (!CLMCLOverrideExecPaths(&suPath, &defPath, probeDetail)) {
+        return NO;
+    }
+    NSString* cmd = [NSString stringWithFormat:@"%@ read %@", defPath,
+                     CLMCLGateOverrideDomains()[0]];
+    NSString* out = nil;
+    int rc = spawn(@[suPath, @"mobile", @"-c", cmd], &out, nil, nil, 0, nil);
+    if (rc != 0 || out.length == 0) {
+        return NO;
+    }
+    for (NSString* key in CLMCLGateOverrideKeys()) {
+        NSString* needle = [NSString stringWithFormat:@"%@ = 1;", key];
+        if ([out rangeOfString:needle].location == NSNotFound) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
+// 诊断报告覆盖状态块：覆盖模式开关 + 主域两键在场状态 + 真实 DOD0 年龄。
+// 「真实年龄」永远取磁盘真值计算，与覆盖值并列展示，不得互相污染。
+static NSDictionary* CLMCLOverrideDiagnostics(void) {
+    NSMutableDictionary* out = [NSMutableDictionary dictionary];
+    BOOL enabled = getLocalBool(@"mcl_gate_override", NO);
+    out[@"enabled"] = @(enabled);
+    out[@"keys_present"] = @(CLMCLGateOverrideKeysPresent());
+    NSMutableDictionary* probeDetail = [NSMutableDictionary dictionary];
+    NSString* suPath = nil;
+    NSString* defPath = nil;
+    out[@"exec_paths_ready"] = @(CLMCLOverrideExecPaths(&suPath, &defPath, probeDetail));
+    // 真实 DOD0 年龄（磁盘真值，独立于覆盖键）。
+    NSString* path = @"/var/mobile/Library/Preferences/com.apple.smartcharging.topoffprotection.plist";
+    NSDictionary* dict = [NSDictionary dictionaryWithContentsOfFile:path];
+    NSNumber* dod0Ts = [dict[@"lastDOD0Update"] isKindOfClass:[NSNumber class]] ? dict[@"lastDOD0Update"] : nil;
+    if (dod0Ts != nil) {
+        double interval = [NSDate date].timeIntervalSinceReferenceDate - dod0Ts.doubleValue;
+        out[@"real_dod0_age_days"] = @(interval / 86400.0);
+    }
+    return out;
+}
+
 // 中和门自动清理（mcl-gate-auto-clear）：经 mobile 用户 cfprefsd 通道把 lastDOD0Update
 // 写为 now，killall PowerUIAgent（大小写敏感）让 loadDefaults 重新加载，轮询等待回归。
 // 每步尽力而为：任一失败返回 NO，调用方照常继续修复（归因不受影响）。
 // 通道约束：不能直改 plist（poweruiagent 经 cfprefsd 读，直改会被缓存覆盖）——真机
 // 2026-10-11 验证 su mobile defaults 写入 + killall PowerUIAgent 可解除中和门。
+// [mcl-override-key-repair] 旧机制降级为配置回退（mcl_gate_repair_legacy，默认关）：
+// 主路径改用上方覆盖键序列。本函数保留原实现不动。
 static BOOL CLMCLNeutralizeGateClear(NSMutableDictionary* detail) {
     double nowApple = [NSDate date].timeIntervalSinceReferenceDate;
     NSString* jbRoot = CLDaemonJbRootPath();
@@ -3356,6 +3566,9 @@ static NSDictionary* collectMCLDiagnosticsWithLayer3(NSDictionary* layer3Overrid
     // 电池计量中和门（DOD0/QMax/满充时间戳复算）：engage 会不会被中和成 101 当场可判，
     // 命中即提示「先充满一次校准」——不用抓 log stream。
     report[@"mitigation_gate"] = MCLMitigationGateEvidence();
+    // [mcl-override-key-repair] 覆盖键状态块（AC3）：覆盖模式开关 + 主域键在场 +
+    // 真实 DOD0 年龄并列展示——覆盖值与真实值不得互相污染。
+    report[@"gate_override"] = CLMCLOverrideDiagnostics();
     // 维持器运行时快照（只读）：即便维持器没跑（旧系统 / 不支持 / 用户关闭）也如实上报，
     // 便于把「执行层缺位却没有任何对抗动作」与「维持器在跑但仍在冷却」区分开。
     report[@"maintain"] = mclMaintainRuntimeSnapshot();
@@ -3531,7 +3744,21 @@ static NSDictionary* performMCLLimitRepairInner(void) {
     NSDictionary* normalize = MCLNormalizePrefsForRepair(beforePrefs);
     BOOL gateCleared = NO;
     NSMutableDictionary* gateClearDetail = [NSMutableDictionary dictionary];
-    {
+    // [mcl-override-key-repair] 双路径：覆盖键为主（无中和窗口、不污染真实数据）；
+    // 旧时间戳刷新降级为配置回退（mcl_gate_repair_legacy，默认关）——给 gauge 学习
+    // 引擎可能自行恢复的设备留自然校准窗口的原语义仅在该回退下保留。
+    if (!getLocalBool(@"mcl_gate_repair_legacy", NO)) {
+        // 覆盖键路径：幂等写两域四键（mobile）→ 逐键回读 → 重启 PowerUIAgent
+        // （覆盖键仅在管理器 init 时读入）。成功后置维持标志，维持器负责兜底补写。
+        gateCleared = CLMCLWriteGateOverrideKeys(gateClearDetail);
+        if (gateCleared) {
+            setLocalBool(@"mcl_gate_override", YES);
+        }
+        appendMCLRepairCoordinationEvent(@"mcl_repair_gate_cleared",
+                                         @{ @"trigger": @"override_keys",
+                                            @"success": @(gateCleared),
+                                            @"agent_restart_rc": gateClearDetail[@"agent_restart_rc"] ?: [NSNull null] });
+    } else {
         NSDictionary* gateBefore = MCLMitigationGateEvidence();
         if ([gateBefore[@"will_neutralize"] boolValue]
             && [gateBefore[@"dod0_age_days"] doubleValue] >= (double)kMCLGateAutoClearDays) {
@@ -3853,6 +4080,18 @@ static NSString* mclMaintainTick(void) {
         mclMaintainRecordState(@"mcl_off_by_user", nil, @"none");
         return @"mcl_off_by_user";
     }
+    // [mcl-override-key-repair] 覆盖模式兜底（AC2）：覆盖键被外部还原/清理后下一周期
+    // 自动补写。轻量检查（一次 su spawn 读主域全域）；缺失才写（写=两域四键+agent 重启）。
+    // 覆盖键不推动任何充电行为，此处补写不与下方各让位分支冲突。
+    if (getLocalBool(@"mcl_gate_override", NO) && !CLMCLGateOverrideKeysPresent()) {
+        NSMutableDictionary* overrideDetail = [NSMutableDictionary dictionary];
+        BOOL rewriteOk = CLMCLWriteGateOverrideKeys(overrideDetail);
+        appendMCLRepairCoordinationEvent(@"mcl_override_keys_restored",
+                                         @{ @"trigger": @"keys_missing",
+                                            @"success": @(rewriteOk) });
+        mclMaintainRecordState(@"override_keys_restored", overrideDetail,
+                               rewriteOk ? @"override_rewritten" : @"override_rewrite_failed");
+    }
     // 官方临时停用窗口在场（disabledUntil 未过期，明早 6:00 截止）：此刻「电流未被压低」
     // 是系统明确的窗口语义而非执行层失效，窗口结束后的插件沿 handleCallback 会自愈重新
     // engage。窗口内重下发 enableMCL 只会对抗系统语义（真机「修好一下又坏」的对抗循环
@@ -4019,6 +4258,16 @@ static void resetBatteryStatusWithContext(BOOL restoreRuntimeSideEffects, NSStri
         restoreAcceleratedChargeStateForReset();
         restoreSmartChargeForReset(reason);
         restoreThermalSimulationForReset();
+    }
+    // [mcl-override-key-repair] 还原官方行为（AC4）：删除覆盖键并清除维持标志。
+    // reset 语义 = 回到无 CL 干预状态，覆盖模式必须一并撤销。
+    {
+        NSMutableDictionary* overrideDetail = [NSMutableDictionary dictionary];
+        BOOL removed = CLMCLRemoveGateOverrideKeys(overrideDetail);
+        setLocalBool(@"mcl_gate_override", NO);
+        appendMCLRepairCoordinationEvent(@"mcl_override_keys_removed",
+                                         @{ @"trigger": reason ?: @"reset",
+                                            @"success": @(removed) });
     }
     if (serv != IO_OBJECT_NULL) {
         NSMutableDictionary* props = [NSMutableDictionary new];
@@ -5048,6 +5297,16 @@ static void tryRestoreSmartChargeAfterCoordination(NSString* reason) {
 // 系统优化充电，并清除本地「永久停用」配置——否则 daemon 会在下一个电池事件
 // 按旧配置立即重新停用，还原无效。
 static NSDictionary* performFullSmartChargeRestore(NSString* reason) {
+    // [mcl-override-key-repair] 完整还原（AC4）：删除覆盖键 + 清除维持标志，
+    // 还原官方行为（与 reset 路径同一语义，无条件执行）。
+    {
+        NSMutableDictionary* overrideDetail = [NSMutableDictionary dictionary];
+        BOOL removed = CLMCLRemoveGateOverrideKeys(overrideDetail);
+        setLocalBool(@"mcl_gate_override", NO);
+        appendMCLRepairCoordinationEvent(@"mcl_override_keys_removed",
+                                         @{ @"trigger": reason ?: @"restore",
+                                            @"success": @(removed) });
+    }
     loadSmartChargeCoordinationRuntimeState();
     BOOL sessionCleared = g_tempSmartChargeDisabledByCL;
     if (sessionCleared) {

@@ -1142,6 +1142,8 @@ static const NSInteger CLAdvAccChargeLPMTag = 405;
     [mclCard addSeparator];
     [self addDiagnosticRowToCard:mclCard key:@"mcl_gate" icon:@"gauge.with.needle" title:CLL(@"计量数据空转") color:[UIColor systemPurpleColor]];
     [mclCard addSeparator];
+    [self addDiagnosticRowToCard:mclCard key:@"mcl_gate_override" icon:@"key.horizontal" title:CLL(@"中和门覆盖模式") color:[UIColor systemIndigoColor]];
+    [mclCard addSeparator];
     [mclCard addPickerRowWithIcon:@"waveform.path.ecg"
                             title:CLL(@"采集原始计量数据")
                             value:CLL(@"采集")
@@ -1165,7 +1167,7 @@ static const NSInteger CLAdvAccChargeLPMTag = 405;
                               tag:CLAdvMCLRepairRowTag
                            target:self
                            action:@selector(repairMCLLimitTapped:)];
-    [self addTipRowToCard:mclCard text:CLL(@"「代理内存层」为系统代理读回语义，非执行层证据；判定「脱节」时可执行强制修复。")];
+    [self addTipRowToCard:mclCard text:CLL(@"「代理内存层」为系统代理读回语义，非执行层证据；判定「脱节」时可执行强制修复。修复会写入中和门覆盖键（覆盖模式生效后维持器自动兜底，真实电池数据不受影响），「还原系统优化充电」或卸载即撤销。")];
     [self.mainStack addArrangedSubview:mclCard];
 
     CLAdvSettingsCard *runtimeCard = [[CLAdvSettingsCard alloc] init];
@@ -1912,7 +1914,7 @@ static const NSInteger CLAdvAccChargeLPMTag = 405;
 - (void)applyMCLDiagnosticsToLabels:(NSDictionary *)diag {
     if (![diag[@"supported"] boolValue]) {
         [self updateDiagnosticValue:CLL(@"不支持") forKey:@"mcl_verdict"];
-        for (NSString *key in @[@"mcl_domain", @"mcl_l1_feature", @"mcl_l1_token", @"mcl_l1_limit", @"mcl_l2", @"mcl_l3", @"mcl_gate"]) {
+        for (NSString *key in @[@"mcl_domain", @"mcl_l1_feature", @"mcl_l1_token", @"mcl_l1_limit", @"mcl_l2", @"mcl_l3", @"mcl_gate", @"mcl_gate_override"]) {
             [self updateDiagnosticValue:@"--" forKey:key];
         }
         return;
@@ -1935,10 +1937,26 @@ static const NSInteger CLAdvAccChargeLPMTag = 405;
                     layer3[@"evidence_grade"] ?: @"--",
                     [layer3[@"present"] boolValue] ? @" (present)" : @""];
     [self updateDiagnosticValue:l3 forKey:@"mcl_l3"];
+    // mcl-override-key-repair:覆盖模式独立行（AC3 双层并列,不与真实值混淆）
+    NSDictionary *gateOverride = [diag[@"gate_override"] isKindOfClass:[NSDictionary class]] ? diag[@"gate_override"] : nil;
+    BOOL overrideOn = [gateOverride[@"enabled"] boolValue];
+    [self updateDiagnosticValue:(overrideOn ? CLL(@"生效中") : CLL(@"未启用")) forKey:@"mcl_gate_override"];
     // mcl-gate-auto-clear:中和门状态 + 计量数据空转时长(用户可读)
     NSDictionary *gate = [diag[@"mitigation_gate"] isKindOfClass:[NSDictionary class]] ? diag[@"mitigation_gate"] : nil;
     if (gate == nil) {
         [self updateDiagnosticValue:@"--" forKey:@"mcl_gate"];
+        return;
+    }
+    if (overrideOn) {
+        // 覆盖模式生效中:中和门已被旁路,mitigation_gate 的 will_neutralize 仍按真实
+        // 时间戳计算,但不再反映实际限充决策——如实双层展示(AC3),不用「被中和」误导。
+        if (gate[@"dod0_age_days"] == nil) {
+            [self updateDiagnosticValue:CLL(@"覆盖模式生效中（门已旁路）") forKey:@"mcl_gate"];
+            return;
+        }
+        double dod0AgeReal = [gate[@"dod0_age_days"] doubleValue];
+        NSString *gateText = [NSString stringWithFormat:CLL(@"覆盖模式生效中（真实空转 %.1f 天，门已旁路）"), dod0AgeReal];
+        [self updateDiagnosticValue:gateText forKey:@"mcl_gate"];
         return;
     }
     BOOL neutralized = [gate[@"will_neutralize"] boolValue];
@@ -1984,9 +2002,12 @@ static const NSInteger CLAdvAccChargeLPMTag = 405;
 }
 
 // 强制修复：二次确认 → repair_mcl_limit → 分层成败反馈 + 刷新诊断（Design Doc 3.5）
+// [mcl-override-key-repair] 修复主路径改为覆盖键机制：写两域四键（mobile）+ 重启
+// PowerUIAgent 一次，中和门永久旁路；维持器随覆盖模式开启自动兜底。可随时经
+// 还原/卸载撤销。旧时间戳机制保留为配置回退（默认关）。
 - (void)repairMCLLimitTapped:(UITapGestureRecognizer *)tap {
     UIAlertController *confirm = [UIAlertController alertControllerWithTitle:CLL(@"强制修复 80% 限制")
-                                                                     message:CLL(@"将规范化 MCL 偏好并无条件重新下发 80% 限制。健康设备不会改变当前选项。继续？")
+                                                                     message:CLL(@"将写入中和门覆盖键（电池学习数据年龄按 1 小时计）并重启充电服务一次，80% 限制随之恢复生效；真实电池数据不会被修改，可随时经「还原系统优化充电」撤销。健康设备不会改变当前选项。继续？")
                                                               preferredStyle:UIAlertControllerStyleAlert];
     [confirm addAction:[UIAlertAction actionWithTitle:CLL(@"取消") style:UIAlertActionStyleCancel handler:nil]];
     [confirm addAction:[UIAlertAction actionWithTitle:CLL(@"执行修复") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {

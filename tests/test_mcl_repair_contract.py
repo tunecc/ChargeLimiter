@@ -1454,12 +1454,20 @@ class MCLGateAutoClearContractTests(unittest.TestCase):
 
     def test_panel_handles_missing_dod0_age(self):
         # 纯 QMax/满充命中时域里没有 DOD0 数据，面板不能伪造「0.0 天」。
+        # [mcl-override-key-repair] 覆盖分支先于本分支出现：非覆盖路径的 nil-age
+        # 分支锚定必须跳过覆盖块，取「未启用」文案之后的同款 nil-age 分支。
         body = function_body(self.adv, "- (void)applyMCLDiagnosticsToLabels:(NSDictionary *)diag {")
-        branch = braced_block(body, body.index('gate[@"dod0_age_days"] == nil'))
+        first = body.index('gate[@"dod0_age_days"] == nil')
+        first_branch = braced_block(body, first)
+        self.assertIn("覆盖模式生效中（门已旁路）", first_branch)
+        second = body.index('gate[@"dod0_age_days"] == nil', first + 1)
+        branch = braced_block(body, second)
         self.assertIn("已空转（限制被中和）", branch)
         self.assertIn('CLL(@"正常")', branch)
         for path in (STRINGS_EN, STRINGS_ZH):
             self.assertIn('"已空转（限制被中和）"', path.read_text())
+        # 覆盖生效且 age 缺失时同样不得伪造「0.0 天」。
+        self.assertIn("覆盖模式生效中（门已旁路）", first_branch)
 
     def test_threshold_comparison_direction(self):
         # 只锁定「调用先于 force enable」不够：把 >= 翻成 < 仍能通过。这里锁定方向和常量。
