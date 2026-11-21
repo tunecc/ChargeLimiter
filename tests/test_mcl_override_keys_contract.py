@@ -217,7 +217,7 @@ class DiagnosticsContractTests(unittest.TestCase):
         # 覆盖生效时不得再展示「限制被中和」——门已旁路，该文案会撒谎。
         fn_start = self.ui.index("- (void)applyMCLDiagnosticsToLabels:")
         fn = self.ui[fn_start:self.ui.index("- (void)copyMCLDiagnosticsTapped:")]
-        override_idx = fn.index("if (overrideOn) {")
+        override_idx = fn.index("if (overrideActive) {")
         neutralized_idx = fn.index("BOOL neutralized = [gate[@\"will_neutralize\"] boolValue];")
         self.assertLess(override_idx, neutralized_idx)
         override_block = braced_block(fn, override_idx)

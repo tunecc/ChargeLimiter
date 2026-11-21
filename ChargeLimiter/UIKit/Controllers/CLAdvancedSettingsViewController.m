@@ -1939,17 +1939,27 @@ static const NSInteger CLAdvAccChargeLPMTag = 405;
                     [layer3[@"present"] boolValue] ? @" (present)" : @""];
     [self updateDiagnosticValue:l3 forKey:@"mcl_l3"];
     // mcl-override-key-repair:覆盖模式独立行（AC3 双层并列,不与真实值混淆）
+    // 主判据 = 覆盖键在场(keys_present,读 PowerUI 偏好域),而非 CL 维持标志。
     NSDictionary *gateOverride = [diag[@"gate_override"] isKindOfClass:[NSDictionary class]] ? diag[@"gate_override"] : nil;
-    BOOL overrideOn = [gateOverride[@"enabled"] boolValue];
-    [self updateDiagnosticValue:(overrideOn ? CLL(@"生效中") : CLL(@"未启用")) forKey:@"mcl_gate_override"];
+    BOOL keysPresent = [gateOverride[@"keys_present"] boolValue];
+    BOOL maintainerOn = [gateOverride[@"enabled"] boolValue];
+    if (keysPresent) {
+        [self updateDiagnosticValue:(maintainerOn ? CLL(@"生效中（维持器兜底）") : CLL(@"生效中")) forKey:@"mcl_gate_override"];
+    } else if (maintainerOn) {
+        [self updateDiagnosticValue:CLL(@"键缺失（维持器下周期补写）") forKey:@"mcl_gate_override"];
+    } else {
+        [self updateDiagnosticValue:CLL(@"未启用") forKey:@"mcl_gate_override"];
+    }
+    // 覆盖键在场 = 中和门被旁路 = 实际限充决策不走真实 DOD0 年龄。
+    BOOL overrideActive = keysPresent;
     // mcl-gate-auto-clear:中和门状态 + 计量数据空转时长(用户可读)
     NSDictionary *gate = [diag[@"mitigation_gate"] isKindOfClass:[NSDictionary class]] ? diag[@"mitigation_gate"] : nil;
     if (gate == nil) {
         [self updateDiagnosticValue:@"--" forKey:@"mcl_gate"];
         return;
     }
-    if (overrideOn) {
-        // 覆盖模式生效中:中和门已被旁路,mitigation_gate 的 will_neutralize 仍按真实
+    if (overrideActive) {
+        // 覆盖键在场:中和门已被旁路,mitigation_gate 的 will_neutralize 仍按真实
         // 时间戳计算,但不再反映实际限充决策——如实双层展示(AC3),不用「被中和」误导。
         if (gate[@"dod0_age_days"] == nil) {
             [self updateDiagnosticValue:CLL(@"覆盖模式生效中（门已旁路）") forKey:@"mcl_gate"];

@@ -619,3 +619,5 @@ Off: stop all control and restore the system state.";
 "覆盖模式生效中（真实空转 %.1f 天，门已旁路）" = "Override active (real idle %.1f days, gate bypassed)";
 "将写入中和门覆盖键（电池学习数据年龄按 1 小时计）并重启充电服务一次，80% 限制随之恢复生效；真实电池数据不会被修改，可随时经「还原系统优化充电」撤销。健康设备不会改变当前选项。继续？" = "Writes the gate override keys (battery learning age treated as 1 hour) and restarts the charging service once; the 80% limit takes effect again. Real battery data is never modified — revoke anytime via Restore Smart Charging. Healthy devices keep their current setting. Continue?";
 "「代理内存层」为系统代理读回语义，非执行层证据；判定「脱节」时可执行强制修复。修复会写入中和门覆盖键（覆盖模式生效后维持器自动兜底，真实电池数据不受影响），「还原系统优化充电」或卸载即撤销。" = "\"Proxy memory layer\" reflects the system proxy read-back, not execution-layer evidence; run Force Repair when \"disconnected\" is shown. Repair writes the gate override keys (maintainer auto-heals once override is on; real battery data untouched) — revoke via Restore Smart Charging or uninstall.";
+"生效中（维持器兜底）" = "Active (maintainer auto-heal on)";
+"键缺失（维持器下周期补写）" = "Keys missing (maintainer will re-write next cycle)";
