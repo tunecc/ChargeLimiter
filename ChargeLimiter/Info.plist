@@ -38,6 +38,7 @@
 	<string></string>
 	<key>LSApplicationQueriesSchemes</key>
 	<array>
+		<string>fila</string>
 		<string>filza</string>
 		<string>filzaescaped</string>
 	</array>

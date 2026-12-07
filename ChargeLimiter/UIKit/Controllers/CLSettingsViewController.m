@@ -193,6 +193,7 @@ static NSArray<NSString *> *CLCollectFilzaInstallHints(void) {
     for (NSString *knownBid in CLKnownFilzaBundleIDs()) {
         [hints addObject:[NSString stringWithFormat:@"known-bid %@ installed=%@", knownBid, [installedBIDs containsObject:knownBid] ? @"yes" : @"no"]];
     }
+    [hints addObject:[NSString stringWithFormat:@"canOpen fila:// = %@", CLCanOpenURLString(@"fila://") ? @"yes" : @"no"]];
     [hints addObject:[NSString stringWithFormat:@"canOpen filza:// = %@", CLCanOpenURLString(@"filza://") ? @"yes" : @"no"]];
     [hints addObject:[NSString stringWithFormat:@"canOpen filzaescaped:// = %@", CLCanOpenURLString(@"filzaescaped://") ? @"yes" : @"no"]];
 
@@ -394,7 +395,7 @@ static void CLOpenPathInFilza(UIViewController *vc, NSString *path) {
     }
 
     NSMutableArray<NSURL *> *candidates = [NSMutableArray array];
-    NSArray<NSString *> *schemes = @[@"filza", @"filzaescaped"];
+    NSArray<NSString *> *schemes = @[@"fila", @"filza", @"filzaescaped"];
     for (NSString *p in CLFilesystemPathVariants(path)) {
         if (p.length == 0) continue;
         NSString *encodedPath = [p stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLPathAllowedCharacterSet]];
